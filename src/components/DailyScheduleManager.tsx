@@ -1,0 +1,980 @@
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  Edit3,
+  FileAudio,
+  Link2,
+  Pause,
+  Play,
+  Plus,
+  Power,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { ConfirmDialogModal } from '@/components/ConfirmDialogModal';
+import { detectAudioDurationSeconds } from '@/lib/audioDuration';
+import { validateAndNormalizeTrackUrl } from '@/lib/audioUrlHelper';
+import {
+  formatStartTimeArabic,
+  isValidStartTime,
+  sortDailyScheduleItems,
+  toArabicDigits,
+} from '@/lib/cairoSchedule';
+import {
+  detectLocalAudioDuration,
+  formatArabicDurationLabel,
+  formatFileSizeArabicMb,
+  formatUploadStageArabicLabel,
+  uploadAudioToGithub,
+  type UploadProgressStage,
+} from '@/lib/githubAudioUpload';
+import type { DailyScheduleItem } from '@/types/radio';
+
+const ACCEPTED_AUDIO_TYPES =
+  'audio/mpeg,audio/mp3,audio/mp4,audio/m4a,audio/aac,audio/ogg,audio/wav,.mp3,.m4a,.ogg,.wav,.aac';
+
+const parseSequenceOrder = (raw: string): number => {
+  const normalized = raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[^\d]/g, '');
+  const parsed = Number.parseInt(normalized, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return Math.min(20, parsed);
+};
+
+interface AddScheduleItemFormProps {
+  onCreateItem: (
+    input: Omit<DailyScheduleItem, 'id' | 'created_at'>
+  ) => Promise<void>;
+}
+
+/**
+ * Isolated top-level form for adding a new scheduled prayer slot.
+ * Memoized at module scope so list re-renders, audio previews, or delete
+ * confirmations never disturb active typing, IME composition, or clipboard paste.
+ */
+const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
+  ({ onCreateItem }) => {
+    const [title, setTitle] = useState('');
+    const [startTime, setStartTime] = useState('06:00');
+    const [sequenceOrderInput, setSequenceOrderInput] = useState('1');
+    const [selectedFile, setSelectedFile] = useState<File | null>(null);
+    const [detectedFileDuration, setDetectedFileDuration] = useState<
+      number | null
+    >(null);
+    const [showManualUrl, setShowManualUrl] = useState(false);
+    const [manualAudioUrl, setManualAudioUrl] = useState('');
+    const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+    const [uploadStage, setUploadStage] =
+      useState<UploadProgressStage>('compressing');
+    const [formError, setFormError] = useState<string | null>(null);
+    const [isSavingNew, setIsSavingNew] = useState(false);
+
+    const newFileInputRef = useRef<HTMLInputElement | null>(null);
+    const isTitleDirtyRef = useRef(false);
+    const fileRequestIdRef = useRef(0);
+
+    const liveAddUrlCheck = useMemo(() => {
+      if (!showManualUrl || !manualAudioUrl.trim()) return null;
+      return validateAndNormalizeTrackUrl(manualAudioUrl);
+    }, [showManualUrl, manualAudioUrl]);
+
+    const handleSelectNewFile = async (
+      e: React.ChangeEvent<HTMLInputElement>
+    ) => {
+      const file = e.target.files?.[0] ?? null;
+      const reqId = ++fileRequestIdRef.current;
+      setFormError(null);
+      setSelectedFile(file);
+      setDetectedFileDuration(null);
+
+      if (!file) return;
+      if (!isTitleDirtyRef.current && !title.trim()) {
+        const cleanedName = file.name
+          .replace(/\.[^.]+$/, '')
+          .replace(/[-_]+/g, ' ')
+          .trim();
+        if (cleanedName) setTitle(cleanedName);
+      }
+
+      const seconds = await detectLocalAudioDuration(file, 1800);
+      if (fileRequestIdRef.current === reqId) {
+        setDetectedFileDuration(seconds);
+      }
+    };
+
+    const clearNewFile = () => {
+      fileRequestIdRef.current += 1;
+      setSelectedFile(null);
+      setDetectedFileDuration(null);
+      if (newFileInputRef.current) {
+        newFileInputRef.current.value = '';
+      }
+    };
+
+    const handleAddSubmit = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setFormError(null);
+
+      if (!title.trim()) {
+        setFormError('من فضلك اكتب اسم الصلاة أو الخدمة الأول.');
+        return;
+      }
+
+      if (!isValidStartTime(startTime)) {
+        setFormError('من فضلك اختار وقت صحيح بتوقيت مصر.');
+        return;
+      }
+
+      if (!selectedFile && (!showManualUrl || !manualAudioUrl.trim())) {
+        setFormError('من فضلك اختر ملفاً صوتياً من جهازك أولاً.');
+        return;
+      }
+
+      setIsSavingNew(true);
+      setUploadProgress(null);
+
+      try {
+        let finalAudioUrl = '';
+        let finalAssetId: number | null = null;
+        let finalDuration = detectedFileDuration ?? 1800;
+
+        if (selectedFile) {
+          if (!detectedFileDuration) {
+            finalDuration = await detectLocalAudioDuration(selectedFile, 1800);
+          }
+          setUploadStage('compressing');
+          setUploadProgress(0);
+          const uploaded = await uploadAudioToGithub({
+            file: selectedFile,
+            durationSeconds: finalDuration,
+            onProgress: (pct, stage) => {
+              setUploadStage(stage);
+              setUploadProgress(pct);
+            },
+          });
+          finalAudioUrl = uploaded.audio_url;
+          finalAssetId = uploaded.github_asset_id;
+          setUploadStage('saving');
+          setUploadProgress(100);
+        } else {
+          const urlValidation = validateAndNormalizeTrackUrl(manualAudioUrl);
+          if (!urlValidation.valid) {
+            setFormError(
+              urlValidation.error ||
+                'من فضلك أدخل رابطاً صوتياً مباشراً ومؤمّناً.'
+            );
+            return;
+          }
+          finalAudioUrl = urlValidation.normalizedUrl;
+          finalDuration = await detectAudioDurationSeconds(finalAudioUrl, 1800);
+        }
+
+        await onCreateItem({
+          title: title.trim(),
+          start_time: startTime.trim(),
+          sequence_order: parseSequenceOrder(sequenceOrderInput),
+          audio_url: finalAudioUrl,
+          github_asset_id: finalAssetId,
+          duration_seconds: finalDuration,
+          is_active: true,
+        });
+
+        isTitleDirtyRef.current = false;
+        setTitle('');
+        setSequenceOrderInput('1');
+        clearNewFile();
+        setManualAudioUrl('');
+        setShowManualUrl(false);
+      } catch (err) {
+        setFormError(`تعذر حفظ الموعد: ${(err as Error).message}`);
+      } finally {
+        setIsSavingNew(false);
+        setUploadProgress(null);
+      }
+    };
+
+    return (
+      <form
+        onSubmit={handleAddSubmit}
+        className="mb-5 grid grid-cols-1 gap-3.5 rounded-xl border border-brass-700/65 bg-mahogany-950/80 p-4 sm:grid-cols-12 sm:items-end"
+        noValidate
+      >
+        <div className="sm:col-span-12 md:col-span-5">
+          <label
+            htmlFor="schedule-new-title"
+            className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
+          >
+            اسم الصلاة أو الخدمة
+          </label>
+          <input
+            id="schedule-new-title"
+            name="scheduleTitle"
+            type="text"
+            autoComplete="off"
+            value={title}
+            onChange={(e) => {
+              isTitleDirtyRef.current = e.target.value.length > 0;
+              setTitle(e.target.value);
+            }}
+            placeholder="مثال: صلاة باكر / القداس الإلهي"
+            className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3.5 py-2 font-body text-base text-dial-cream placeholder:text-brass-300/35 focus:border-dial-glow focus:outline-none"
+          />
+        </div>
+
+        <div className="sm:col-span-6 md:col-span-4">
+          <label
+            htmlFor="schedule-new-time"
+            className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
+          >
+            الميعاد (توقيت مصر)
+          </label>
+          <input
+            id="schedule-new-time"
+            name="scheduleStartTime"
+            type="time"
+            dir="ltr"
+            value={startTime}
+            onChange={(e) => setStartTime(e.target.value)}
+            className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-left font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+          />
+        </div>
+
+        <div className="sm:col-span-6 md:col-span-3">
+          <label
+            htmlFor="schedule-new-seq"
+            className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
+          >
+            الترتيب في نفس الساعة
+          </label>
+          <input
+            id="schedule-new-seq"
+            name="scheduleSequenceOrder"
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
+            dir="ltr"
+            value={sequenceOrderInput}
+            onChange={(e) => setSequenceOrderInput(e.target.value)}
+            onBlur={() =>
+              setSequenceOrderInput(
+                String(parseSequenceOrder(sequenceOrderInput))
+              )
+            }
+            className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-center font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+          />
+        </div>
+
+        {/* Direct File Picker Primary Control */}
+        <div className="space-y-2.5 sm:col-span-12">
+          <input
+            ref={newFileInputRef}
+            id="schedule-new-file"
+            name="scheduleFile"
+            type="file"
+            accept={ACCEPTED_AUDIO_TYPES}
+            onChange={(e) => void handleSelectNewFile(e)}
+            className="sr-only"
+          />
+
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+            <label
+              htmlFor="schedule-new-file"
+              className="inline-flex min-h-[48px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-dashed border-brass-500/85 bg-mahogany-900/90 px-4 py-2.5 font-kufi text-xs font-bold text-dial-cream transition-colors hover:border-dial-glow hover:bg-mahogany-800 sm:text-sm"
+            >
+              <Upload
+                aria-hidden="true"
+                className="h-4 w-4 shrink-0 text-brass-300"
+              />
+              <span>
+                {selectedFile
+                  ? 'تغيير الملف الصوتي المختار'
+                  : 'رفع ملف صوتي من جهازك'}
+              </span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={isSavingNew}
+              className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-200 brass-plate px-5 py-2.5 font-kufi text-sm font-bold text-mahogany-950 shadow-md transition-transform hover:scale-[1.01] active:scale-[0.99] disabled:opacity-60 sm:min-w-[165px]"
+            >
+              <Plus
+                aria-hidden="true"
+                className="h-4 w-4 shrink-0"
+                strokeWidth={2.5}
+              />
+              <span>{isSavingNew ? 'جارٍ الرفع والحفظ…' : 'إضافة للجدول'}</span>
+            </button>
+          </div>
+
+          {/* Selected File Summary Badge */}
+          {selectedFile && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brass-600/70 bg-mahogany-900/95 px-3.5 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <FileAudio
+                  aria-hidden="true"
+                  className="h-4 w-4 shrink-0 text-dial-glow"
+                />
+                <div className="min-w-0">
+                  <p className="truncate font-kufi text-xs font-bold text-dial-cream sm:text-sm">
+                    {selectedFile.name}
+                  </p>
+                  <p className="font-kufi text-[11px] text-brass-300">
+                    {formatFileSizeArabicMb(selectedFile.size)}
+                    {detectedFileDuration
+                      ? ` — ${formatArabicDurationLabel(detectedFileDuration)}`
+                      : ' — جارٍ قراءة المدة…'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={isSavingNew}
+                onClick={clearNewFile}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-brass-700 bg-mahogany-950 px-2.5 font-kufi text-[11px] font-bold text-brass-200 hover:bg-mahogany-800 disabled:opacity-50"
+              >
+                <X aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>إلغاء الملف</span>
+              </button>
+            </div>
+          )}
+
+          {/* Vintage Antique-Brass Upload Progress Bar */}
+          {uploadProgress !== null && (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={uploadProgress}
+              className="space-y-1.5 rounded-xl border border-brass-500/75 bg-mahogany-950/90 p-3 shadow-inner"
+            >
+              <div className="flex items-center justify-between font-kufi text-xs font-bold text-dial-glow">
+                <span>
+                  {formatUploadStageArabicLabel(uploadStage, uploadProgress)}
+                </span>
+                <span className="tabular-nums">
+                  {toArabicDigits(uploadProgress)}٪
+                </span>
+              </div>
+              <div className="h-3 w-full overflow-hidden rounded-full border border-brass-700/70 bg-mahogany-900">
+                <div
+                  className="h-full rounded-full brass-trim-horizontal transition-all duration-200"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Subtle Collapsed Secondary Manual URL Toggle (Hidden by Default) */}
+          <div className="pt-0.5">
+            <button
+              type="button"
+              onClick={() => setShowManualUrl((prev) => !prev)}
+              className="inline-flex cursor-pointer items-center gap-1.5 font-kufi text-[11px] font-semibold text-brass-300/80 underline-offset-4 hover:text-dial-glow hover:underline"
+            >
+              <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>أو إدخال رابط صوتي مباشر يدوياً</span>
+            </button>
+
+            {showManualUrl && (
+              <div className="mt-2 space-y-1.5">
+                <input
+                  id="schedule-new-url"
+                  name="scheduleManualAudioUrl"
+                  type="url"
+                  inputMode="url"
+                  dir="ltr"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={manualAudioUrl}
+                  onChange={(e) => setManualAudioUrl(e.target.value)}
+                  placeholder="الصق الرابط الصوتي المباشر هنا"
+                  className="min-h-[44px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3.5 py-2 text-left font-kufi text-xs text-dial-cream placeholder:text-right placeholder:text-brass-300/40 focus:border-dial-glow focus:outline-none"
+                />
+                {!formError && liveAddUrlCheck && (
+                  <p
+                    role={liveAddUrlCheck.valid ? 'status' : 'alert'}
+                    className={`font-kufi text-xs leading-relaxed ${
+                      liveAddUrlCheck.valid
+                        ? 'font-medium text-emerald-300/95'
+                        : 'font-semibold text-amber-300'
+                    }`}
+                  >
+                    {liveAddUrlCheck.valid
+                      ? liveAddUrlCheck.hint
+                      : liveAddUrlCheck.error}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {formError && (
+          <p
+            role="alert"
+            className="rounded-xl border border-red-500/60 bg-red-950/50 px-3.5 py-2.5 font-kufi text-xs font-semibold leading-relaxed text-red-200 sm:col-span-12"
+          >
+            {formError}
+          </p>
+        )}
+      </form>
+    );
+  }
+);
+
+AddScheduleItemForm.displayName = 'AddScheduleItemForm';
+
+interface EditScheduleItemRowProps {
+  item: DailyScheduleItem;
+  onSave: (
+    id: string,
+    patch: Partial<Omit<DailyScheduleItem, 'id' | 'created_at'>>
+  ) => Promise<void>;
+  onCancel: () => void;
+}
+
+/**
+ * Isolated top-level inline editor row for a single daily prayer item.
+ * Initializes local draft values once on mount so background refreshes or
+ * preview toggles never overwrite active edits.
+ */
+const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
+  ({ item, onSave, onCancel }) => {
+    const [editTitle, setEditTitle] = useState(item.title);
+    const [editStartTime, setEditStartTime] = useState(item.start_time);
+    const [editSequenceInput, setEditSequenceInput] = useState(
+      String(item.sequence_order)
+    );
+    const [editReplacementFile, setEditReplacementFile] = useState<File | null>(
+      null
+    );
+    const [editDetectedDuration, setEditDetectedDuration] = useState<
+      number | null
+    >(null);
+    const [showEditManualUrl, setShowEditManualUrl] = useState(false);
+    const [editManualUrl, setEditManualUrl] = useState(item.audio_url);
+    const [editUploadProgress, setEditUploadProgress] = useState<number | null>(
+      null
+    );
+    const [editUploadStage, setEditUploadStage] =
+      useState<UploadProgressStage>('compressing');
+    const [editError, setEditError] = useState<string | null>(null);
+    const [isSavingEdit, setIsSavingEdit] = useState(false);
+    const fileRequestIdRef = useRef(0);
+
+    const handleSelectReplacementFile = async (
+      e: React.ChangeEvent<HTMLInputElement>
+    ) => {
+      const file = e.target.files?.[0] ?? null;
+      const reqId = ++fileRequestIdRef.current;
+      setEditError(null);
+      setEditReplacementFile(file);
+      setEditDetectedDuration(null);
+      if (!file) return;
+      const seconds = await detectLocalAudioDuration(file, 1800);
+      if (fileRequestIdRef.current === reqId) {
+        setEditDetectedDuration(seconds);
+      }
+    };
+
+    const handleSave = async () => {
+      setEditError(null);
+
+      if (!editTitle.trim()) {
+        setEditError('اسم الصلاة لا يمكن أن يكون فارغاً.');
+        return;
+      }
+
+      if (!isValidStartTime(editStartTime)) {
+        setEditError('الوقت غير صحيح — اختار ساعة ودقيقة بتوقيت مصر.');
+        return;
+      }
+
+      setIsSavingEdit(true);
+      setEditUploadProgress(null);
+
+      try {
+        let nextAudioUrl = item.audio_url;
+        let nextAssetId = item.github_asset_id ?? null;
+        let nextDuration = item.duration_seconds;
+
+        if (editReplacementFile) {
+          nextDuration =
+            editDetectedDuration ??
+            (await detectLocalAudioDuration(
+              editReplacementFile,
+              item.duration_seconds
+            ));
+          setEditUploadStage('compressing');
+          setEditUploadProgress(0);
+          const uploaded = await uploadAudioToGithub({
+            file: editReplacementFile,
+            durationSeconds: nextDuration,
+            oldAssetId: item.github_asset_id ?? null,
+            oldAudioUrl: item.audio_url,
+            onProgress: (pct, stage) => {
+              setEditUploadStage(stage);
+              setEditUploadProgress(pct);
+            },
+          });
+          nextAudioUrl = uploaded.audio_url;
+          nextAssetId = uploaded.github_asset_id;
+          setEditUploadStage('saving');
+          setEditUploadProgress(100);
+        } else if (
+          showEditManualUrl &&
+          editManualUrl.trim() &&
+          editManualUrl.trim() !== item.audio_url
+        ) {
+          const urlValidation = validateAndNormalizeTrackUrl(editManualUrl);
+          if (!urlValidation.valid) {
+            setEditError(
+              urlValidation.error ||
+                'من فضلك أدخل رابطاً صوتياً مباشراً ومؤمّناً.'
+            );
+            return;
+          }
+          nextAudioUrl = urlValidation.normalizedUrl;
+          nextAssetId = null;
+          nextDuration = await detectAudioDurationSeconds(
+            nextAudioUrl,
+            item.duration_seconds
+          );
+        }
+
+        await onSave(item.id, {
+          title: editTitle.trim(),
+          start_time: editStartTime.trim(),
+          sequence_order: parseSequenceOrder(editSequenceInput),
+          audio_url: nextAudioUrl,
+          github_asset_id: nextAssetId,
+          duration_seconds: nextDuration,
+        });
+
+        onCancel();
+      } catch (err) {
+        setEditError(`تعذر تعديل الموعد: ${(err as Error).message}`);
+      } finally {
+        setIsSavingEdit(false);
+        setEditUploadProgress(null);
+      }
+    };
+
+    return (
+      <li className="rounded-xl border-2 border-dial-glow/80 bg-mahogany-900/95 p-4 shadow-lg">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-12">
+          <div className="sm:col-span-12 md:col-span-5">
+            <label
+              htmlFor={`schedule-edit-title-${item.id}`}
+              className="mb-1.5 block font-kufi text-xs font-bold text-brass-200"
+            >
+              اسم الصلاة
+            </label>
+            <input
+              id={`schedule-edit-title-${item.id}`}
+              name="editScheduleTitle"
+              type="text"
+              autoComplete="off"
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="min-h-[44px] w-full rounded-xl border border-brass-700 bg-mahogany-950 px-3 py-2 font-body text-base text-dial-cream focus:border-dial-glow focus:outline-none"
+            />
+          </div>
+
+          <div className="sm:col-span-6 md:col-span-4">
+            <label
+              htmlFor={`schedule-edit-time-${item.id}`}
+              className="mb-1.5 block font-kufi text-xs font-bold text-brass-200"
+            >
+              الميعاد (توقيت مصر)
+            </label>
+            <input
+              id={`schedule-edit-time-${item.id}`}
+              name="editScheduleStartTime"
+              type="time"
+              dir="ltr"
+              value={editStartTime}
+              onChange={(e) => setEditStartTime(e.target.value)}
+              className="min-h-[44px] w-full rounded-xl border border-brass-700 bg-mahogany-950 px-3 py-2 text-left font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+            />
+          </div>
+
+          <div className="sm:col-span-6 md:col-span-3">
+            <label
+              htmlFor={`schedule-edit-seq-${item.id}`}
+              className="mb-1.5 block font-kufi text-xs font-bold text-brass-200"
+            >
+              الترتيب
+            </label>
+            <input
+              id={`schedule-edit-seq-${item.id}`}
+              name="editScheduleSequenceOrder"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              dir="ltr"
+              value={editSequenceInput}
+              onChange={(e) => setEditSequenceInput(e.target.value)}
+              onBlur={() =>
+                setEditSequenceInput(
+                  String(parseSequenceOrder(editSequenceInput))
+                )
+              }
+              className="min-h-[44px] w-full rounded-xl border border-brass-700 bg-mahogany-950 px-3 py-2 text-center font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+            />
+          </div>
+
+          {/* Replace Audio File Button */}
+          <div className="space-y-2.5 sm:col-span-12">
+            <input
+              id={`schedule-edit-file-${item.id}`}
+              name="editScheduleFile"
+              type="file"
+              accept={ACCEPTED_AUDIO_TYPES}
+              onChange={(e) => void handleSelectReplacementFile(e)}
+              className="sr-only"
+            />
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label
+                htmlFor={`schedule-edit-file-${item.id}`}
+                className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-brass-500/80 bg-mahogany-950 px-4 py-2 font-kufi text-xs font-bold text-dial-cream hover:border-dial-glow hover:bg-mahogany-800"
+              >
+                <Upload aria-hidden="true" className="h-4 w-4 text-brass-300" />
+                <span>تغيير الملف الصوتي</span>
+              </label>
+
+              <span className="min-w-0 break-words font-kufi text-xs leading-relaxed text-brass-300/90">
+                {editReplacementFile
+                  ? `${editReplacementFile.name} (${formatFileSizeArabicMb(editReplacementFile.size)}${
+                      editDetectedDuration
+                        ? ` — ${formatArabicDurationLabel(editDetectedDuration)}`
+                        : ''
+                    })`
+                  : `الملف الحالي محفوظ (${formatArabicDurationLabel(item.duration_seconds)})`}
+              </span>
+            </div>
+
+            {editUploadProgress !== null && (
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={editUploadProgress}
+                className="space-y-1.5 rounded-xl border border-brass-500/75 bg-mahogany-950/90 p-3.5"
+              >
+                <div className="flex items-center justify-between font-kufi text-xs font-bold text-dial-glow">
+                  <span>
+                    {formatUploadStageArabicLabel(
+                      editUploadStage,
+                      editUploadProgress
+                    )}
+                  </span>
+                  <span className="tabular-nums">
+                    {toArabicDigits(editUploadProgress)}٪
+                  </span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full border border-brass-700/70 bg-mahogany-900">
+                  <div
+                    className="h-full rounded-full brass-trim-horizontal transition-all duration-200"
+                    style={{ width: `${editUploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowEditManualUrl((prev) => !prev)}
+              className="inline-flex cursor-pointer items-center gap-1.5 font-kufi text-[11px] font-semibold text-brass-300/75 hover:text-dial-glow hover:underline"
+            >
+              <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>أو إدخال رابط صوتي مباشر يدوياً</span>
+            </button>
+
+            {showEditManualUrl && (
+              <input
+                id={`schedule-edit-url-${item.id}`}
+                name="editScheduleManualUrl"
+                type="url"
+                inputMode="url"
+                dir="ltr"
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={editManualUrl}
+                onChange={(e) => setEditManualUrl(e.target.value)}
+                className="min-h-[42px] w-full rounded-xl border border-brass-700 bg-mahogany-950 px-3 py-2 text-left font-kufi text-xs text-dial-cream focus:border-dial-glow focus:outline-none"
+              />
+            )}
+          </div>
+
+          {editError && (
+            <p
+              role="alert"
+              className="rounded-xl border border-red-500/60 bg-red-950/50 px-3.5 py-2.5 font-kufi text-xs font-semibold leading-relaxed text-red-200 sm:col-span-12"
+            >
+              {editError}
+            </p>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2.5 pt-1 sm:col-span-12">
+            <button
+              type="button"
+              disabled={isSavingEdit}
+              onClick={onCancel}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-700 bg-mahogany-800 px-4 font-kufi text-xs font-bold text-dial-cream hover:bg-mahogany-700 disabled:opacity-60"
+            >
+              <X aria-hidden="true" className="h-4 w-4" />
+              <span>إلغاء</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isSavingEdit}
+              onClick={() => void handleSave()}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-200 brass-plate px-4 font-kufi text-xs font-bold text-mahogany-950 shadow-md disabled:opacity-60"
+            >
+              <Check aria-hidden="true" className="h-4 w-4" />
+              <span>{isSavingEdit ? 'جارٍ الحفظ…' : 'حفظ التعديل'}</span>
+            </button>
+          </div>
+        </div>
+      </li>
+    );
+  }
+);
+
+EditScheduleItemRow.displayName = 'EditScheduleItemRow';
+
+interface DailyScheduleManagerProps {
+  items: DailyScheduleItem[];
+  previewingUrl: string | null;
+  onPreviewUrl: (url: string) => void;
+  onCreateItem: (
+    input: Omit<DailyScheduleItem, 'id' | 'created_at'>
+  ) => Promise<void>;
+  onUpdateItem: (
+    id: string,
+    patch: Partial<Omit<DailyScheduleItem, 'id' | 'created_at'>>
+  ) => Promise<void>;
+  onDeleteItem: (item: DailyScheduleItem) => Promise<void>;
+}
+
+/**
+ * Full CRUD manager for daily scheduled prayers (Africa/Cairo 24h time + sequence_order).
+ * Primary workflow uses invisible direct MP3 file upload with live antique-brass progress bar
+ * and local browser duration detection (manual direct URL entry stays hidden by default).
+ */
+export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
+  React.memo(
+    ({
+      items,
+      previewingUrl,
+      onPreviewUrl,
+      onCreateItem,
+      onUpdateItem,
+      onDeleteItem,
+    }) => {
+      const [editingId, setEditingId] = useState<string | null>(null);
+      const [togglingId, setTogglingId] = useState<string | null>(null);
+      const [confirmDeleteItem, setConfirmDeleteItem] =
+        useState<DailyScheduleItem | null>(null);
+
+      const sortedItems = useMemo(
+        () => sortDailyScheduleItems(items),
+        [items]
+      );
+
+      const handleCancelEdit = useCallback(() => {
+        setEditingId(null);
+      }, []);
+
+      const handleCancelDelete = useCallback(() => {
+        setConfirmDeleteItem(null);
+      }, []);
+
+      const handleToggleActive = async (item: DailyScheduleItem) => {
+        setTogglingId(item.id);
+        try {
+          await onUpdateItem(item.id, { is_active: !item.is_active });
+        } finally {
+          setTogglingId(null);
+        }
+      };
+
+      return (
+        <div>
+          {/* Isolated Add New Scheduled Prayer Form */}
+          <AddScheduleItemForm onCreateItem={onCreateItem} />
+
+          {/* Schedule List */}
+          {sortedItems.length === 0 ? (
+            <p className="rounded-xl border border-brass-700/40 bg-mahogany-950/60 px-4 py-6 text-center font-body text-base text-brass-200/80">
+              لا توجد مواعيد مضافة بعد.. أضف أول موعد صلاة من الخانات فوق.
+            </p>
+          ) : (
+            <ul className="space-y-3">
+              {sortedItems.map((item) => {
+                const isEditing = editingId === item.id;
+                const isPreviewing = previewingUrl === item.audio_url;
+
+                if (isEditing) {
+                  return (
+                    <EditScheduleItemRow
+                      key={item.id}
+                      item={item}
+                      onSave={onUpdateItem}
+                      onCancel={handleCancelEdit}
+                    />
+                  );
+                }
+
+                return (
+                  <li
+                    key={item.id}
+                    className={`flex flex-col gap-3 rounded-xl border px-3.5 py-3.5 transition-opacity sm:px-4 lg:flex-row lg:items-center lg:justify-between ${
+                      item.is_active
+                        ? 'border-brass-700/65 bg-mahogany-950/85'
+                        : 'border-brass-800/40 bg-mahogany-950/45 opacity-65'
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+                      <div className="flex shrink-0 flex-col items-center rounded-xl border border-brass-700/75 bg-mahogany-900 px-2.5 py-1.5 text-center">
+                        <span className="whitespace-nowrap font-kufi text-xs font-bold tabular-nums text-dial-glow">
+                          {formatStartTimeArabic(item.start_time)}
+                        </span>
+                        <span className="whitespace-nowrap font-kufi text-[10px] text-brass-300/80">
+                          رقم {toArabicDigits(item.sequence_order)}
+                        </span>
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="break-words font-body text-base font-bold leading-snug text-dial-cream sm:text-lg">
+                            {item.title}
+                          </p>
+                          {!item.is_active && (
+                            <span className="whitespace-nowrap rounded-md border border-amber-500/50 bg-amber-950/50 px-2 py-0.5 font-kufi text-[10px] font-bold text-amber-200">
+                              موقوف مؤقتاً
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 font-kufi text-[11px] leading-relaxed text-brass-300/80">
+                          {formatArabicDurationLabel(item.duration_seconds)} — ملف صوتي جاهز للبث
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onPreviewUrl(item.audio_url)}
+                        aria-label={
+                          isPreviewing
+                            ? `إيقاف ${item.title}`
+                            : `سماع ${item.title}`
+                        }
+                        className={`inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 font-kufi text-xs font-bold transition-colors ${
+                          isPreviewing
+                            ? 'border-dial-glow bg-dial-glow/20 text-dial-glow'
+                            : 'border-brass-700 bg-mahogany-800 text-brass-200 hover:bg-mahogany-700'
+                        }`}
+                      >
+                        {isPreviewing ? (
+                          <Pause
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                          />
+                        ) : (
+                          <Play
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                          />
+                        )}
+                        <span>{isPreviewing ? 'إيقاف' : 'معاينة'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={togglingId === item.id}
+                        onClick={() => void handleToggleActive(item)}
+                        className={`inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 font-kufi text-xs font-bold transition-colors ${
+                          item.is_active
+                            ? 'border-emerald-600/70 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-900/60'
+                            : 'border-amber-600/70 bg-amber-950/50 text-amber-200 hover:bg-amber-900/60'
+                        }`}
+                      >
+                        <Power
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span>{item.is_active ? 'مفعّل' : 'تفعيل'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setEditingId(item.id)}
+                        className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-600 bg-mahogany-800 px-3 font-kufi text-xs font-bold text-dial-cream hover:bg-mahogany-700"
+                      >
+                        <Edit3
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span>تعديل</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteItem(item)}
+                        aria-label={`حذف ${item.title}`}
+                        className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-red-700/80 bg-red-950/75 px-3 font-kufi text-xs font-bold text-red-200 hover:bg-red-900"
+                      >
+                        <Trash2
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span>حذف</span>
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {/* Delete Confirmation Modal (Rendered in document.body Portal) */}
+          <ConfirmDialogModal
+            isOpen={Boolean(confirmDeleteItem)}
+            titleId="delete-schedule-dialog-title"
+            title="تأكيد حذف الموعد"
+            description={
+              confirmDeleteItem
+                ? `هل تريد حذف «${confirmDeleteItem.title}» من جدول الصلوات اليومية؟`
+                : ''
+            }
+            onCancel={handleCancelDelete}
+            onConfirm={async () => {
+              if (!confirmDeleteItem) return;
+              const target = confirmDeleteItem;
+              await onDeleteItem(target);
+              setConfirmDeleteItem(null);
+            }}
+          />
+        </div>
+      );
+    }
+  );
+
+DailyScheduleManager.displayName = 'DailyScheduleManager';

@@ -1,0 +1,49 @@
+{
+  "name": "church-radio-aswan",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "APP_TARGET=listener vite --port 5173",
+    "dev:listener": "APP_TARGET=listener vite --port 5173",
+    "dev:admin": "APP_TARGET=admin vite --port 5174",
+    "build": "npm run build:all",
+    "build:listener": "tsc -b && APP_TARGET=listener vite build",
+    "build:admin": "tsc -b && APP_TARGET=admin vite build",
+    "build:all": "tsc -b && APP_TARGET=listener vite build && APP_TARGET=admin vite build",
+    "lint": "tsc --noEmit",
+    "preview": "vite preview --outDir dist-listener --port 4173",
+    "preview:listener": "vite preview --outDir dist-listener --port 4173",
+    "preview:admin": "vite preview --outDir dist-admin --port 4174",
+    "android:sync:listener": "npm run build:listener && CAP_TARGET=listener npx cap sync android",
+    "android:sync:admin": "npm run build:admin && CAP_TARGET=admin npx cap sync android",
+    "android:build:listener": "npm run android:sync:listener && bash scripts/build-android.sh listener",
+    "android:build:admin": "npm run android:sync:admin && bash scripts/build-android.sh admin",
+    "android:build:all": "npm run android:build:listener && npm run android:build:admin"
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "@capacitor/android": "^8.6.2",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/cli": "^8.6.2",
+    "@capacitor/core": "^8.6.2",
+    "@capacitor/splash-screen": "^8.0.2",
+    "@capacitor/status-bar": "^8.0.4",
+    "@supabase/supabase-js": "^2.49.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tailwind-merge": "^2.5.5"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.6.3"
+  }
+}

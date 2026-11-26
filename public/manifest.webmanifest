@@ -1,0 +1,39 @@
+{
+  "name": "راديو المنجلية الأرثوذكسية",
+  "short_name": "راديو المنجلية",
+  "description": "راديو المنجلية الأرثوذكسية - بث مباشر للقداسات والصلوات اليومية والترانيم والألحان القبطية ٢٤ ساعة بتوقيت مصر.",
+  "dir": "rtl",
+  "lang": "ar",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#1a0f0a",
+  "background_color": "#1a0f0a",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192-maskable.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

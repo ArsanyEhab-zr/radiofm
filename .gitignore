@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-*/
+dist-ssr/
+.vite/
+
+# Environment secrets (keep .env.example tracked)
+.env
+.env.local
+.env.*.local
+*.local
+
+# Android signing keys & keystores (NEVER commit)
+signing/
+*.jks
+*.keystore
+key.properties
+keystore.properties
+signing.properties
+
+# Android & Gradle build artifacts
+releases/
+android-*/app/build/
+android-*/build/
+android-*/.gradle/
+android-*/local.properties
+**/build/
+.gradle/
+local.properties
+.idea/
+*.aab
+*.apk
+*.zip
+
+# Local media downloads & logs
+/downloads/
+*.log
+
+# Unrelated local skill/reference clones
+bencium-marketplace/
+ui-ux-pro-max-skill/
+
+# OS files
+.DS_Store
