@@ -2,7 +2,7 @@
   "buildCommand": "npm run build:admin",
   "outputDirectory": "dist-admin",
   "framework": "vite",
-  "cleanUrls": true,
+  "cleanUrls": false,
   "rewrites": [
     { "source": "/privacy", "destination": "/privacy.html" },
     { "source": "/privacy.html", "destination": "/privacy.html" },
