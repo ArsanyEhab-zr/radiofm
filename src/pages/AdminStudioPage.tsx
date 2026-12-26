@@ -16,38 +16,43 @@ import { FillerTracksManager } from '@/components/FillerTracksManager';
 import { LiveBroadcastPanel } from '@/components/LiveBroadcastPanel';
 import { StudioLoginGate } from '@/components/StudioLoginGate';
 import {
-  SEED_DAILY_SCHEDULE,
   SEED_FILLER_TRACKS,
   SEED_RADIO_STATE,
 } from '@/config/station';
-import { sortDailyScheduleItems } from '@/lib/cairoSchedule';
-import { deleteGithubReleaseAsset } from '@/lib/githubAudioUpload';
 import {
-  createDailyScheduleItem,
   createFillerTrack,
-  deleteDailyScheduleItem,
   deleteFillerTrack,
-  fetchDailySchedule,
   fetchFillerTracks,
-  fetchListenerBundle,
+  fetchRadioState,
   notifyRadioProgramUpdated,
   reorderFillerTracks,
-  updateDailyScheduleItem,
   updateFillerTrack,
   verifyChurchAdmin,
 } from '@/lib/radioSync';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  copyWeeklyScheduleDay,
+  createWeeklyScheduleItem,
+  deleteGithubAudioAssetIfUnreferenced,
+  deleteWeeklyScheduleItem,
+  fetchAllWeeklySchedule,
+  getArabicDayName,
+  getCairoDayOfWeek,
+  syncTodayScheduleFromWeekly,
+  updateWeeklyScheduleItem,
+} from '@/lib/weeklyScheduleSync';
 import type {
-  DailyScheduleItem,
+  DayOfWeek,
   FillerTrack,
   RadioState,
+  WeeklyScheduleItem,
 } from '@/types/radio';
 
 /**
  * Standalone Admin Broadcast Studio ("غرفة إذاعة راديو المنجلية الأرثوذكسية").
  * Designed for extreme simplicity in 3 vintage wooden cards:
- *   1. جدول الصلوات والمواعيد اليومية (Full CRUD)
- *   2. ملفات أوقات الفراغ (Loop between prayers)
+ *   1. جدول الصلوات الأسبوعي المتكرر (Saturday–Friday, Full CRUD + Copy Day + Audio Reuse)
+ *   2. ملفات أوقات الفراغ (Shared global loop between prayers for all 7 days)
  *   3. البث المباشر الاستثنائي (Optional Live Override, OFF by default)
  */
 export const AdminStudioPage: React.FC = () => {
@@ -57,11 +62,22 @@ export const AdminStudioPage: React.FC = () => {
   );
   const [authError, setAuthError] = useState<string | null>(null);
 
+  const [todayCairoDow, setTodayCairoDow] = useState<DayOfWeek>(() =>
+    getCairoDayOfWeek()
+  );
+  const [selectedDow, setSelectedDow] = useState<DayOfWeek>(() =>
+    getCairoDayOfWeek()
+  );
+  const [isSyncingToday, setIsSyncingToday] = useState<boolean>(false);
+
   const [radioState, setRadioState] = useState<RadioState>(SEED_RADIO_STATE);
-  const [schedule, setSchedule] =
-    useState<DailyScheduleItem[]>(SEED_DAILY_SCHEDULE);
+  const [weeklySchedule, setWeeklySchedule] = useState<WeeklyScheduleItem[]>(
+    []
+  );
   const [fillerTracks, setFillerTracks] =
     useState<FillerTrack[]>(SEED_FILLER_TRACKS);
+  const fillerTracksRef = useRef<FillerTrack[]>(fillerTracks);
+  fillerTracksRef.current = fillerTracks;
 
   const verifiedUserIdRef = useRef<string | null>(null);
 
@@ -76,6 +92,15 @@ export const AdminStudioPage: React.FC = () => {
   previewingUrlRef.current = previewingUrl;
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [stopLiveAudioSignal, setStopLiveAudioSignal] = useState<number>(0);
+
+  // Keep today's Cairo weekday badge accurate across midnight while Studio stays open
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const nextDow = getCairoDayOfWeek();
+      setTodayCairoDow((prev) => (prev === nextDow ? prev : nextDow));
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Verify Supabase Auth session AND membership in public.admin_users
   useEffect(() => {
@@ -147,11 +172,15 @@ export const AdminStudioPage: React.FC = () => {
     let mounted = true;
 
     const load = async () => {
-      const bundle = await fetchListenerBundle();
+      const [nextRadioState, nextWeekly, nextFillers] = await Promise.all([
+        fetchRadioState(),
+        fetchAllWeeklySchedule().catch(() => [] as WeeklyScheduleItem[]),
+        fetchFillerTracks(),
+      ]);
       if (!mounted) return;
-      setRadioState(bundle.radioState);
-      setSchedule(bundle.schedule);
-      setFillerTracks(bundle.fillerTracks);
+      setRadioState(nextRadioState);
+      setWeeklySchedule(nextWeekly);
+      setFillerTracks(nextFillers);
     };
 
     void load();
@@ -194,7 +223,7 @@ export const AdminStudioPage: React.FC = () => {
     bannerTimerRef.current = window.setTimeout(() => {
       setStudioBanner((prev) => (prev === msg ? null : prev));
       bannerTimerRef.current = null;
-    }, 4800);
+    }, 5200);
   }, []);
 
   const stopPreview = useCallback(() => {
@@ -253,42 +282,142 @@ export const AdminStudioPage: React.FC = () => {
   }, []);
 
   const handleCreateScheduleItem = useCallback(
-    async (input: Omit<DailyScheduleItem, 'id' | 'created_at'>) => {
-      const created = await createDailyScheduleItem(input);
-      const refreshed = await fetchDailySchedule();
-      setSchedule(refreshed);
-      void notifyRadioProgramUpdated();
-      showNotice(`تمت إضافة "${created.title}" إلى جدول الصلوات اليومية.`);
+    async (input: Omit<WeeklyScheduleItem, 'id' | 'created_at'>) => {
+      await createWeeklyScheduleItem(input);
+      const refreshed = await fetchAllWeeklySchedule();
+      setWeeklySchedule(refreshed);
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      if (input.day_of_week === currentTodayDow) {
+        await syncTodayScheduleFromWeekly(true);
+        void notifyRadioProgramUpdated();
+        showNotice('تم الحفظ وتحديث البث المباشر لليوم بنجاح');
+      } else {
+        showNotice(
+          `تم الحفظ في جدول يوم ${getArabicDayName(input.day_of_week)} — سيبدأ بثه تلقائياً في موعده`
+        );
+      }
     },
     [showNotice]
   );
 
   const handleUpdateScheduleItem = useCallback(
     async (
-      id: string,
-      patch: Partial<Omit<DailyScheduleItem, 'id' | 'created_at'>>
+      previousItem: WeeklyScheduleItem,
+      patch: Partial<Omit<WeeklyScheduleItem, 'id' | 'created_at'>>
     ) => {
-      const updated = await updateDailyScheduleItem(id, patch);
-      const refreshed = await fetchDailySchedule();
-      setSchedule(refreshed);
-      void notifyRadioProgramUpdated();
-      showNotice(`تم تحديث "${updated.title}" بنجاح.`);
+      const updated = await updateWeeklyScheduleItem(previousItem.id, patch);
+      const refreshed = await fetchAllWeeklySchedule();
+      setWeeklySchedule(refreshed);
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      if (updated.day_of_week === currentTodayDow) {
+        await syncTodayScheduleFromWeekly(true);
+        void notifyRadioProgramUpdated();
+        showNotice('تم الحفظ وتحديث البث المباشر لليوم بنجاح');
+      } else {
+        showNotice(
+          `تم الحفظ في جدول يوم ${getArabicDayName(updated.day_of_week)} — سيبدأ بثه تلقائياً في موعده`
+        );
+      }
+
+      // Safe shared-audio cleanup: only delete replaced remote asset if 0 rows still reference it
+      if (
+        patch.audio_url &&
+        patch.audio_url.trim() !== previousItem.audio_url.trim()
+      ) {
+        void deleteGithubAudioAssetIfUnreferenced(
+          previousItem.github_asset_id,
+          previousItem.audio_url
+        );
+      }
     },
     [showNotice]
   );
 
   const handleDeleteScheduleItem = useCallback(
-    async (item: DailyScheduleItem) => {
-      await deleteDailyScheduleItem(item.id);
-      void deleteGithubReleaseAsset(item.github_asset_id, item.audio_url);
-      setSchedule((prev) =>
-        sortDailyScheduleItems(prev.filter((row) => row.id !== item.id))
+    async (item: WeeklyScheduleItem) => {
+      await deleteWeeklyScheduleItem(item.id);
+      setWeeklySchedule((prev) => prev.filter((row) => row.id !== item.id));
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      if (item.day_of_week === currentTodayDow) {
+        // Sync daily_schedule FIRST so reference-count check sees the updated daily_schedule
+        await syncTodayScheduleFromWeekly(true);
+        void notifyRadioProgramUpdated();
+        showNotice('تم الحذف وتحديث البث المباشر لليوم بنجاح');
+      } else {
+        showNotice(
+          `تم الحذف من جدول يوم ${getArabicDayName(item.day_of_week)} — لن يتأثر بث اليوم`
+        );
+      }
+
+      // CRITICAL SHARED-AUDIO SAFETY: only delete GitHub Release file if ref count across
+      // weekly_schedule, daily_schedule, and filler_tracks is strictly 0
+      void deleteGithubAudioAssetIfUnreferenced(
+        item.github_asset_id,
+        item.audio_url
       );
-      void notifyRadioProgramUpdated();
-      showNotice('تم حذف الموعد وملفه الصوتي بنجاح.');
     },
     [showNotice]
   );
+
+  const handleCopyDaySchedule = useCallback(
+    async (sourceDow: DayOfWeek, targetDows: DayOfWeek[]) => {
+      const result = await copyWeeklyScheduleDay(sourceDow, targetDows);
+      const refreshed = await fetchAllWeeklySchedule();
+      setWeeklySchedule(refreshed);
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      if (result.synced_today) {
+        void notifyRadioProgramUpdated();
+        showNotice('تم نسخ الجدول وتحديث البث المباشر لليوم بنجاح');
+      } else {
+        showNotice(
+          `تم نسخ جدول يوم ${getArabicDayName(sourceDow)} إلى الأيام المختارة بنجاح — سيبدأ بثها تلقائياً في مواعيدها`
+        );
+      }
+
+      // Safely clean up any replaced target-day audio assets whose reference count dropped to 0
+      if (result.replaced_assets.length > 0) {
+        void Promise.all(
+          result.replaced_assets.map((asset) =>
+            deleteGithubAudioAssetIfUnreferenced(
+              asset.github_asset_id,
+              asset.audio_url
+            )
+          )
+        );
+      }
+    },
+    [showNotice]
+  );
+
+  const handleForceSyncToday = useCallback(async () => {
+    if (isSyncingToday) return;
+    setIsSyncingToday(true);
+    try {
+      await syncTodayScheduleFromWeekly(true);
+      void notifyRadioProgramUpdated();
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+      showNotice(
+        `تم تحديث البث المباشر لليوم (${getArabicDayName(currentTodayDow)}) بنجاح`
+      );
+    } catch (err) {
+      showNotice(`تعذر تحديث بث اليوم: ${(err as Error).message}`);
+    } finally {
+      setIsSyncingToday(false);
+    }
+  }, [isSyncingToday, showNotice]);
 
   const handleCreateFillerTrack = useCallback(
     async (input: Omit<FillerTrack, 'id' | 'created_at'>) => {
@@ -306,11 +435,23 @@ export const AdminStudioPage: React.FC = () => {
       id: string,
       patch: Partial<Omit<FillerTrack, 'id' | 'created_at'>>
     ) => {
+      const previous = fillerTracksRef.current.find((t) => t.id === id) ?? null;
       const updated = await updateFillerTrack(id, patch);
       const refreshed = await fetchFillerTracks();
       setFillerTracks(refreshed);
       void notifyRadioProgramUpdated();
       showNotice(`تم تحديث "${updated.title}" بنجاح.`);
+
+      if (
+        previous &&
+        patch.audio_url &&
+        patch.audio_url.trim() !== previous.audio_url.trim()
+      ) {
+        void deleteGithubAudioAssetIfUnreferenced(
+          previous.github_asset_id,
+          previous.audio_url
+        );
+      }
     },
     [showNotice]
   );
@@ -333,10 +474,15 @@ export const AdminStudioPage: React.FC = () => {
   const handleDeleteFillerTrack = useCallback(
     async (track: FillerTrack) => {
       await deleteFillerTrack(track.id);
-      void deleteGithubReleaseAsset(track.github_asset_id, track.audio_url);
       setFillerTracks((prev) => prev.filter((item) => item.id !== track.id));
       void notifyRadioProgramUpdated();
       showNotice('تم حذف الملف الصوتي من قائمة ما بين الصلوات.');
+
+      // Shared-audio safety: delete from GitHub Releases only when unreferenced everywhere
+      void deleteGithubAudioAssetIfUnreferenced(
+        track.github_asset_id,
+        track.audio_url
+      );
     },
     [showNotice]
   );
@@ -417,7 +563,7 @@ export const AdminStudioPage: React.FC = () => {
                   غرفة إذاعة راديو المنجلية الأرثوذكسية
                 </h1>
                 <p className="mt-1 font-body text-sm leading-relaxed text-brass-200/90 sm:text-base">
-                  إدارة جدول الصلوات اليومية وملفات أوقات الفراغ والبث المباشر الاستثنائي
+                  إدارة جدول الصلوات الأسبوعي المتكرر وملفات أوقات الفراغ والبث المباشر الاستثنائي
                 </p>
               </div>
             </div>
@@ -443,10 +589,10 @@ export const AdminStudioPage: React.FC = () => {
         )}
 
         {/* ==================================================================== */}
-        {/* القسم الأول: جدول الصلوات والمواعيد اليومية (Full CRUD)               */}
+        {/* القسم الأول: جدول الصلوات الأسبوعي المتكرر (السبت – الجمعة)           */}
         {/* ==================================================================== */}
         <section
-          aria-label="القسم الأول: جدول الصلوات والمواعيد اليومية"
+          aria-label="القسم الأول: جدول الصلوات الأسبوعي المتكرر"
           className="relative z-0 overflow-hidden rounded-[24px] border-2 border-brass-700/85 mahogany-cabinet px-4 py-6 shadow-cabinet sm:p-6"
         >
           <BrassCornerProtector corner="top-right" />
@@ -455,20 +601,26 @@ export const AdminStudioPage: React.FC = () => {
           <div className="relative z-10 px-3 sm:px-4">
             <div className="mb-4 border-b border-brass-700/40 pb-3 text-right">
               <h2 className="font-calligraphy text-2xl font-bold leading-snug text-dial-cream">
-                ١. جدول الصلوات والمواعيد اليومية
+                ١. جدول الصلوات الأسبوعي المتكرر (السبت – الجمعة)
               </h2>
               <p className="mt-1.5 font-body text-sm leading-relaxed text-brass-200/85 sm:text-base">
-                تشتغل كل صلاة تلقائياً في ميعادها بتوقيت مصر — ولو فيه أكتر من صلاة في نفس الساعة بيشتغلوا ورا بعض حسب الترتيب (١ ثم ٢ ثم ٣)
+                نظّم جدول كل يوم من أيام الأسبوع مرة واحدة ويتكرر تلقائياً كل أسبوع بتوقيت مصر، مع التبديل التلقائي لجدول اليوم الجديد في منتصف الليل.
               </p>
             </div>
 
             <DailyScheduleManager
-              items={schedule}
+              weeklyItems={weeklySchedule}
+              selectedDow={selectedDow}
+              todayCairoDow={todayCairoDow}
+              onSelectDow={setSelectedDow}
               previewingUrl={previewingUrl}
               onPreviewUrl={handlePreviewUrl}
               onCreateItem={handleCreateScheduleItem}
               onUpdateItem={handleUpdateScheduleItem}
               onDeleteItem={handleDeleteScheduleItem}
+              onCopyDaySchedule={handleCopyDaySchedule}
+              onForceSyncToday={handleForceSyncToday}
+              isSyncingToday={isSyncingToday}
             />
           </div>
         </section>

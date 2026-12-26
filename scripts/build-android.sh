@@ -68,8 +68,8 @@ build_admin() {
     ./gradlew --no-daemon clean assembleRelease
   )
   cp "$ROOT_DIR/android-admin/app/build/outputs/apk/release/app-release.apk" \
-     "$ROOT_DIR/releases/AlMangalia-Admin-v1.0.1.apk"
-  verify_apk "$ROOT_DIR/releases/AlMangalia-Admin-v1.0.1.apk"
+     "$ROOT_DIR/releases/AlMangalia-Admin-v1.0.2.apk"
+  verify_apk "$ROOT_DIR/releases/AlMangalia-Admin-v1.0.2.apk"
 }
 
 case "$TARGET" in

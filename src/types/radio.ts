@@ -23,6 +23,21 @@ export interface DailyScheduleItem {
   created_at?: string;
 }
 
+/** Standard Postgres EXTRACT(DOW) & JS Date.getDay() mapping: 0=Sun .. 6=Sat */
+export type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface WeeklyScheduleItem extends DailyScheduleItem {
+  day_of_week: DayOfWeek;
+}
+
+export interface ReusableAudioOption {
+  audio_url: string;
+  title: string;
+  github_asset_id: number | null;
+  duration_seconds: number;
+  daysUsed: DayOfWeek[];
+}
+
 export interface FillerTrack {
   id: string;
   title: string;

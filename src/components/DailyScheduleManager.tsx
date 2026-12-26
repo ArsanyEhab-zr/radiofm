@@ -1,24 +1,29 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Copy,
   Edit3,
   FileAudio,
+  Library,
   Link2,
   Pause,
   Play,
   Plus,
   Power,
+  Radio,
+  RefreshCw,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { ConfirmDialogModal } from '@/components/ConfirmDialogModal';
+import { CopyDayScheduleModal } from '@/components/CopyDayScheduleModal';
+import { ReusableAudioPicker } from '@/components/ReusableAudioPicker';
 import { detectAudioDurationSeconds } from '@/lib/audioDuration';
 import { validateAndNormalizeTrackUrl } from '@/lib/audioUrlHelper';
 import {
   formatStartTimeArabic,
   isValidStartTime,
-  sortDailyScheduleItems,
   toArabicDigits,
 } from '@/lib/cairoSchedule';
 import {
@@ -29,7 +34,16 @@ import {
   uploadAudioToGithub,
   type UploadProgressStage,
 } from '@/lib/githubAudioUpload';
-import type { DailyScheduleItem } from '@/types/radio';
+import {
+  EGYPTIAN_WEEK_DAYS,
+  getArabicDayName,
+  sortWeeklyScheduleItems,
+} from '@/lib/weeklyScheduleSync';
+import type {
+  DayOfWeek,
+  ReusableAudioOption,
+  WeeklyScheduleItem,
+} from '@/types/radio';
 
 const ACCEPTED_AUDIO_TYPES =
   'audio/mpeg,audio/mp3,audio/mp4,audio/m4a,audio/aac,audio/ogg,audio/wav,.mp3,.m4a,.ogg,.wav,.aac';
@@ -45,18 +59,28 @@ const parseSequenceOrder = (raw: string): number => {
 };
 
 interface AddScheduleItemFormProps {
+  selectedDow: DayOfWeek;
+  reusableAudioOptions: ReusableAudioOption[];
+  previewingUrl: string | null;
+  onPreviewUrl: (url: string) => void;
   onCreateItem: (
-    input: Omit<DailyScheduleItem, 'id' | 'created_at'>
+    input: Omit<WeeklyScheduleItem, 'id' | 'created_at'>
   ) => Promise<void>;
 }
 
 /**
- * Isolated top-level form for adding a new scheduled prayer slot.
+ * Isolated top-level form for adding a new scheduled prayer slot to the selected weekday.
  * Memoized at module scope so list re-renders, audio previews, or delete
  * confirmations never disturb active typing, IME composition, or clipboard paste.
  */
 const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
-  ({ onCreateItem }) => {
+  ({
+    selectedDow,
+    reusableAudioOptions,
+    previewingUrl,
+    onPreviewUrl,
+    onCreateItem,
+  }) => {
     const [title, setTitle] = useState('');
     const [startTime, setStartTime] = useState('06:00');
     const [sequenceOrderInput, setSequenceOrderInput] = useState('1');
@@ -64,6 +88,9 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
     const [detectedFileDuration, setDetectedFileDuration] = useState<
       number | null
     >(null);
+    const [selectedReusable, setSelectedReusable] =
+      useState<ReusableAudioOption | null>(null);
+    const [showReusablePicker, setShowReusablePicker] = useState(false);
     const [showManualUrl, setShowManualUrl] = useState(false);
     const [manualAudioUrl, setManualAudioUrl] = useState('');
     const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -75,6 +102,8 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
     const newFileInputRef = useRef<HTMLInputElement | null>(null);
     const isTitleDirtyRef = useRef(false);
     const fileRequestIdRef = useRef(0);
+
+    const selectedDayName = getArabicDayName(selectedDow);
 
     const liveAddUrlCheck = useMemo(() => {
       if (!showManualUrl || !manualAudioUrl.trim()) return null;
@@ -89,6 +118,10 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
       setFormError(null);
       setSelectedFile(file);
       setDetectedFileDuration(null);
+      if (file) {
+        setSelectedReusable(null);
+        setShowReusablePicker(false);
+      }
 
       if (!file) return;
       if (!isTitleDirtyRef.current && !title.trim()) {
@@ -114,6 +147,27 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
       }
     };
 
+    const handleChooseReusable = useCallback(
+      (option: ReusableAudioOption) => {
+        setFormError(null);
+        fileRequestIdRef.current += 1;
+        setSelectedFile(null);
+        setDetectedFileDuration(null);
+        if (newFileInputRef.current) {
+          newFileInputRef.current.value = '';
+        }
+        setManualAudioUrl('');
+        setShowManualUrl(false);
+        setSelectedReusable(option);
+        setShowReusablePicker(false);
+
+        if (!isTitleDirtyRef.current && !title.trim()) {
+          setTitle(option.title);
+        }
+      },
+      [title]
+    );
+
     const handleAddSubmit = async (e: React.FormEvent) => {
       e.preventDefault();
       setFormError(null);
@@ -128,8 +182,14 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         return;
       }
 
-      if (!selectedFile && (!showManualUrl || !manualAudioUrl.trim())) {
-        setFormError('من فضلك اختر ملفاً صوتياً من جهازك أولاً.');
+      if (
+        !selectedFile &&
+        !selectedReusable &&
+        (!showManualUrl || !manualAudioUrl.trim())
+      ) {
+        setFormError(
+          'من فضلك ارفع ملفاً صوتياً من جهازك أو اختر من الملفات المرفوعة سابقاً.'
+        );
         return;
       }
 
@@ -159,6 +219,10 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           finalAssetId = uploaded.github_asset_id;
           setUploadStage('saving');
           setUploadProgress(100);
+        } else if (selectedReusable) {
+          finalAudioUrl = selectedReusable.audio_url;
+          finalAssetId = selectedReusable.github_asset_id ?? null;
+          finalDuration = selectedReusable.duration_seconds;
         } else {
           const urlValidation = validateAndNormalizeTrackUrl(manualAudioUrl);
           if (!urlValidation.valid) {
@@ -173,6 +237,7 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         }
 
         await onCreateItem({
+          day_of_week: selectedDow,
           title: title.trim(),
           start_time: startTime.trim(),
           sequence_order: parseSequenceOrder(sequenceOrderInput),
@@ -186,6 +251,8 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         setTitle('');
         setSequenceOrderInput('1');
         clearNewFile();
+        setSelectedReusable(null);
+        setShowReusablePicker(false);
         setManualAudioUrl('');
         setShowManualUrl(false);
       } catch (err) {
@@ -207,7 +274,7 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
             htmlFor="schedule-new-title"
             className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
           >
-            اسم الصلاة أو الخدمة
+            اسم الصلاة أو الخدمة (يوم {selectedDayName})
           </label>
           <input
             id="schedule-new-title"
@@ -269,7 +336,7 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           />
         </div>
 
-        {/* Direct File Picker Primary Control */}
+        {/* Direct File Picker + Reuse Uploaded File + Submit */}
         <div className="space-y-2.5 sm:col-span-12">
           <input
             ref={newFileInputRef}
@@ -297,6 +364,22 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
               </span>
             </label>
 
+            {reusableAudioOptions.length > 0 && (
+              <button
+                type="button"
+                disabled={isSavingNew}
+                onClick={() => setShowReusablePicker((prev) => !prev)}
+                className={`inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-2.5 font-kufi text-xs font-bold transition-colors disabled:opacity-60 sm:text-sm ${
+                  showReusablePicker || selectedReusable
+                    ? 'border-dial-glow bg-dial-glow/15 text-dial-glow'
+                    : 'border-brass-600/85 bg-mahogany-900 text-brass-200 hover:border-brass-400 hover:bg-mahogany-800'
+                }`}
+              >
+                <Library aria-hidden="true" className="h-4 w-4 shrink-0" />
+                <span>اختيار من ملفات مرفوعة سابقاً</span>
+              </button>
+            )}
+
             <button
               type="submit"
               disabled={isSavingNew}
@@ -307,11 +390,28 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
                 className="h-4 w-4 shrink-0"
                 strokeWidth={2.5}
               />
-              <span>{isSavingNew ? 'جارٍ الرفع والحفظ…' : 'إضافة للجدول'}</span>
+              <span>
+                {isSavingNew
+                  ? 'جارٍ الحفظ…'
+                  : `إضافة ليوم ${selectedDayName}`}
+              </span>
             </button>
           </div>
 
-          {/* Selected File Summary Badge */}
+          {/* Searchable Reuse Audio Picker */}
+          {showReusablePicker && (
+            <ReusableAudioPicker
+              idPrefix="add-schedule"
+              options={reusableAudioOptions}
+              selectedAudioUrl={selectedReusable?.audio_url ?? null}
+              previewingUrl={previewingUrl}
+              onPreviewUrl={onPreviewUrl}
+              onSelect={handleChooseReusable}
+              onClose={() => setShowReusablePicker(false)}
+            />
+          )}
+
+          {/* Selected Local File Summary Badge */}
           {selectedFile && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brass-600/70 bg-mahogany-900/95 px-3.5 py-2.5">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -340,6 +440,37 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
               >
                 <X aria-hidden="true" className="h-3.5 w-3.5" />
                 <span>إلغاء الملف</span>
+              </button>
+            </div>
+          )}
+
+          {/* Selected Reusable Audio Summary Badge */}
+          {selectedReusable && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/55 bg-emerald-950/35 px-3.5 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <Library
+                  aria-hidden="true"
+                  className="h-4 w-4 shrink-0 text-emerald-300"
+                />
+                <div className="min-w-0">
+                  <p className="truncate font-kufi text-xs font-bold text-dial-cream sm:text-sm">
+                    {selectedReusable.title}
+                  </p>
+                  <p className="font-kufi text-[11px] text-emerald-200/90">
+                    ملف محفوظ مسبقاً (بدون إعادة رفع) —{' '}
+                    {formatArabicDurationLabel(selectedReusable.duration_seconds)}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={isSavingNew}
+                onClick={() => setSelectedReusable(null)}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-emerald-600/60 bg-mahogany-950 px-2.5 font-kufi text-[11px] font-bold text-emerald-200 hover:bg-mahogany-800 disabled:opacity-50"
+              >
+                <X aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>إلغاء الاختيار</span>
               </button>
             </div>
           )}
@@ -374,7 +505,16 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           <div className="pt-0.5">
             <button
               type="button"
-              onClick={() => setShowManualUrl((prev) => !prev)}
+              onClick={() => {
+                setShowManualUrl((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setSelectedReusable(null);
+                    setShowReusablePicker(false);
+                  }
+                  return next;
+                });
+              }}
               className="inline-flex cursor-pointer items-center gap-1.5 font-kufi text-[11px] font-semibold text-brass-300/80 underline-offset-4 hover:text-dial-glow hover:underline"
             >
               <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
@@ -433,21 +573,37 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
 AddScheduleItemForm.displayName = 'AddScheduleItemForm';
 
 interface EditScheduleItemRowProps {
-  item: DailyScheduleItem;
+  item: WeeklyScheduleItem;
+  reusableAudioOptions: ReusableAudioOption[];
+  previewingUrl: string | null;
+  onPreviewUrl: (url: string) => void;
   onSave: (
-    id: string,
-    patch: Partial<Omit<DailyScheduleItem, 'id' | 'created_at'>>
+    item: WeeklyScheduleItem,
+    patch: Partial<Omit<WeeklyScheduleItem, 'id' | 'created_at'>>
   ) => Promise<void>;
   onCancel: () => void;
 }
 
 /**
- * Isolated top-level inline editor row for a single daily prayer item.
+ * Isolated top-level inline editor row for a single weekly prayer item.
  * Initializes local draft values once on mount so background refreshes or
  * preview toggles never overwrite active edits.
+ *
+ * SHARED-AUDIO SAFETY:
+ * Never passes `oldAssetId` / `oldAudioUrl` to `uploadAudioToGithub` directly;
+ * parent `AdminStudioPage` deletes the replaced GitHub Release asset ONLY after
+ * confirming 0 remaining references across `weekly_schedule`, `daily_schedule`,
+ * and `filler_tracks`.
  */
 const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
-  ({ item, onSave, onCancel }) => {
+  ({
+    item,
+    reusableAudioOptions,
+    previewingUrl,
+    onPreviewUrl,
+    onSave,
+    onCancel,
+  }) => {
     const [editTitle, setEditTitle] = useState(item.title);
     const [editStartTime, setEditStartTime] = useState(item.start_time);
     const [editSequenceInput, setEditSequenceInput] = useState(
@@ -459,6 +615,9 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
     const [editDetectedDuration, setEditDetectedDuration] = useState<
       number | null
     >(null);
+    const [editSelectedReusable, setEditSelectedReusable] =
+      useState<ReusableAudioOption | null>(null);
+    const [showEditReusablePicker, setShowEditReusablePicker] = useState(false);
     const [showEditManualUrl, setShowEditManualUrl] = useState(false);
     const [editManualUrl, setEditManualUrl] = useState(item.audio_url);
     const [editUploadProgress, setEditUploadProgress] = useState<number | null>(
@@ -478,12 +637,29 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
       setEditError(null);
       setEditReplacementFile(file);
       setEditDetectedDuration(null);
+      if (file) {
+        setEditSelectedReusable(null);
+        setShowEditReusablePicker(false);
+      }
       if (!file) return;
       const seconds = await detectLocalAudioDuration(file, 1800);
       if (fileRequestIdRef.current === reqId) {
         setEditDetectedDuration(seconds);
       }
     };
+
+    const handleChooseEditReusable = useCallback(
+      (option: ReusableAudioOption) => {
+        setEditError(null);
+        fileRequestIdRef.current += 1;
+        setEditReplacementFile(null);
+        setEditDetectedDuration(null);
+        setEditSelectedReusable(option);
+        setShowEditReusablePicker(false);
+        setShowEditManualUrl(false);
+      },
+      []
+    );
 
     const handleSave = async () => {
       setEditError(null);
@@ -515,11 +691,11 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
             ));
           setEditUploadStage('compressing');
           setEditUploadProgress(0);
+          // Do NOT pass oldAssetId/oldAudioUrl here: parent safely cleans up old asset
+          // only after verifying 0 remaining references across all days & filler tracks.
           const uploaded = await uploadAudioToGithub({
             file: editReplacementFile,
             durationSeconds: nextDuration,
-            oldAssetId: item.github_asset_id ?? null,
-            oldAudioUrl: item.audio_url,
             onProgress: (pct, stage) => {
               setEditUploadStage(stage);
               setEditUploadProgress(pct);
@@ -529,6 +705,10 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
           nextAssetId = uploaded.github_asset_id;
           setEditUploadStage('saving');
           setEditUploadProgress(100);
+        } else if (editSelectedReusable) {
+          nextAudioUrl = editSelectedReusable.audio_url;
+          nextAssetId = editSelectedReusable.github_asset_id ?? null;
+          nextDuration = editSelectedReusable.duration_seconds;
         } else if (
           showEditManualUrl &&
           editManualUrl.trim() &&
@@ -550,7 +730,7 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
           );
         }
 
-        await onSave(item.id, {
+        await onSave(item, {
           title: editTitle.trim(),
           start_time: editStartTime.trim(),
           sequence_order: parseSequenceOrder(editSequenceInput),
@@ -634,7 +814,7 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
             />
           </div>
 
-          {/* Replace Audio File Button */}
+          {/* Replace Audio File or Reuse Existing Audio */}
           <div className="space-y-2.5 sm:col-span-12">
             <input
               id={`schedule-edit-file-${item.id}`}
@@ -654,6 +834,22 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
                 <span>تغيير الملف الصوتي</span>
               </label>
 
+              {reusableAudioOptions.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isSavingEdit}
+                  onClick={() => setShowEditReusablePicker((prev) => !prev)}
+                  className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 font-kufi text-xs font-bold transition-colors ${
+                    showEditReusablePicker || editSelectedReusable
+                      ? 'border-dial-glow bg-dial-glow/15 text-dial-glow'
+                      : 'border-brass-600/80 bg-mahogany-950 text-brass-200 hover:border-brass-400 hover:bg-mahogany-800'
+                  }`}
+                >
+                  <Library aria-hidden="true" className="h-4 w-4" />
+                  <span>اختيار من ملفات مرفوعة سابقاً</span>
+                </button>
+              )}
+
               <span className="min-w-0 break-words font-kufi text-xs leading-relaxed text-brass-300/90">
                 {editReplacementFile
                   ? `${editReplacementFile.name} (${formatFileSizeArabicMb(editReplacementFile.size)}${
@@ -661,9 +857,25 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
                         ? ` — ${formatArabicDurationLabel(editDetectedDuration)}`
                         : ''
                     })`
-                  : `الملف الحالي محفوظ (${formatArabicDurationLabel(item.duration_seconds)})`}
+                  : editSelectedReusable
+                    ? `سيتم استخدام: «${editSelectedReusable.title}» (${formatArabicDurationLabel(editSelectedReusable.duration_seconds)})`
+                    : `الملف الحالي محفوظ (${formatArabicDurationLabel(item.duration_seconds)})`}
               </span>
             </div>
+
+            {showEditReusablePicker && (
+              <ReusableAudioPicker
+                idPrefix={`edit-schedule-${item.id}`}
+                options={reusableAudioOptions}
+                selectedAudioUrl={
+                  editSelectedReusable?.audio_url ?? item.audio_url
+                }
+                previewingUrl={previewingUrl}
+                onPreviewUrl={onPreviewUrl}
+                onSelect={handleChooseEditReusable}
+                onClose={() => setShowEditReusablePicker(false)}
+              />
+            )}
 
             {editUploadProgress !== null && (
               <div
@@ -695,7 +907,16 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
 
             <button
               type="button"
-              onClick={() => setShowEditManualUrl((prev) => !prev)}
+              onClick={() => {
+                setShowEditManualUrl((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setEditSelectedReusable(null);
+                    setShowEditReusablePicker(false);
+                  }
+                  return next;
+                });
+              }}
               className="inline-flex cursor-pointer items-center gap-1.5 font-kufi text-[11px] font-semibold text-brass-300/75 hover:text-dial-glow hover:underline"
             >
               <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
@@ -759,43 +980,141 @@ const EditScheduleItemRow: React.FC<EditScheduleItemRowProps> = React.memo(
 EditScheduleItemRow.displayName = 'EditScheduleItemRow';
 
 interface DailyScheduleManagerProps {
-  items: DailyScheduleItem[];
+  weeklyItems: WeeklyScheduleItem[];
+  selectedDow: DayOfWeek;
+  todayCairoDow: DayOfWeek;
+  onSelectDow: (dow: DayOfWeek) => void;
   previewingUrl: string | null;
   onPreviewUrl: (url: string) => void;
   onCreateItem: (
-    input: Omit<DailyScheduleItem, 'id' | 'created_at'>
+    input: Omit<WeeklyScheduleItem, 'id' | 'created_at'>
   ) => Promise<void>;
   onUpdateItem: (
-    id: string,
-    patch: Partial<Omit<DailyScheduleItem, 'id' | 'created_at'>>
+    item: WeeklyScheduleItem,
+    patch: Partial<Omit<WeeklyScheduleItem, 'id' | 'created_at'>>
   ) => Promise<void>;
-  onDeleteItem: (item: DailyScheduleItem) => Promise<void>;
+  onDeleteItem: (item: WeeklyScheduleItem) => Promise<void>;
+  onCopyDaySchedule: (
+    sourceDow: DayOfWeek,
+    targetDows: DayOfWeek[]
+  ) => Promise<void>;
+  onForceSyncToday: () => Promise<void>;
+  isSyncingToday: boolean;
 }
 
 /**
- * Full CRUD manager for daily scheduled prayers (Africa/Cairo 24h time + sequence_order).
- * Primary workflow uses invisible direct MP3 file upload with live antique-brass progress bar
- * and local browser duration detection (manual direct URL entry stays hidden by default).
+ * Full 7-day recurring weekly schedule manager (Saturday–Friday, no calendar dates).
+ * Reads/writes `public.weekly_schedule` filtered by `day_of_week`, with:
+ *   1) Egyptian 7-day tab bar with today's live badge & per-day item counts
+ *   2) Copy-day schedule modal to duplicate one day into other weekdays
+ *   3) Reusable uploaded audio picker across all 7 days (zero re-uploads)
+ *   4) Instant live propagation when editing today's Cairo day + manual sync button
  */
 export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
   React.memo(
     ({
-      items,
+      weeklyItems,
+      selectedDow,
+      todayCairoDow,
+      onSelectDow,
       previewingUrl,
       onPreviewUrl,
       onCreateItem,
       onUpdateItem,
       onDeleteItem,
+      onCopyDaySchedule,
+      onForceSyncToday,
+      isSyncingToday,
     }) => {
       const [editingId, setEditingId] = useState<string | null>(null);
       const [togglingId, setTogglingId] = useState<string | null>(null);
       const [confirmDeleteItem, setConfirmDeleteItem] =
-        useState<DailyScheduleItem | null>(null);
+        useState<WeeklyScheduleItem | null>(null);
+      const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
 
-      const sortedItems = useMemo(
-        () => sortDailyScheduleItems(items),
-        [items]
+      // Reset open inline editor when switching days
+      useEffect(() => {
+        setEditingId(null);
+      }, [selectedDow]);
+
+      // Item counts per day of week (0..6) for day tabs & copy modal
+      const dayCounts = useMemo(() => {
+        const counts: Record<DayOfWeek, number> = {
+          0: 0,
+          1: 0,
+          2: 0,
+          3: 0,
+          4: 0,
+          5: 0,
+          6: 0,
+        };
+        for (const item of weeklyItems) {
+          counts[item.day_of_week] = (counts[item.day_of_week] ?? 0) + 1;
+        }
+        return counts;
+      }, [weeklyItems]);
+
+      // Unique previously-uploaded audio library across all 7 days
+      const reusableAudioOptions = useMemo<ReusableAudioOption[]>(() => {
+        const byUrl = new Map<
+          string,
+          {
+            audio_url: string;
+            title: string;
+            github_asset_id: number | null;
+            duration_seconds: number;
+            daysSet: Set<DayOfWeek>;
+          }
+        >();
+
+        for (const row of weeklyItems) {
+          const url = row.audio_url.trim();
+          if (!url) continue;
+          const existing = byUrl.get(url);
+          if (existing) {
+            existing.daysSet.add(row.day_of_week);
+            if (!existing.github_asset_id && row.github_asset_id) {
+              existing.github_asset_id = row.github_asset_id;
+            }
+          } else {
+            byUrl.set(url, {
+              audio_url: url,
+              title: row.title,
+              github_asset_id: row.github_asset_id ?? null,
+              duration_seconds: row.duration_seconds,
+              daysSet: new Set<DayOfWeek>([row.day_of_week]),
+            });
+          }
+        }
+
+        return Array.from(byUrl.values())
+          .map((entry) => ({
+            audio_url: entry.audio_url,
+            title: entry.title,
+            github_asset_id: entry.github_asset_id,
+            duration_seconds: entry.duration_seconds,
+            daysUsed: EGYPTIAN_WEEK_DAYS.map((d) => d.dow).filter((dow) =>
+              entry.daysSet.has(dow)
+            ),
+          }))
+          .sort((a, b) => a.title.localeCompare(b.title, 'ar'));
+      }, [weeklyItems]);
+
+      const selectedDayItems = useMemo(
+        () =>
+          sortWeeklyScheduleItems(
+            weeklyItems.filter((item) => item.day_of_week === selectedDow)
+          ),
+        [weeklyItems, selectedDow]
       );
+
+      const activeSelectedCount = useMemo(
+        () => selectedDayItems.filter((item) => item.is_active).length,
+        [selectedDayItems]
+      );
+
+      const isSelectedToday = selectedDow === todayCairoDow;
+      const selectedDayName = getArabicDayName(selectedDow);
 
       const handleCancelEdit = useCallback(() => {
         setEditingId(null);
@@ -805,28 +1124,161 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
         setConfirmDeleteItem(null);
       }, []);
 
-      const handleToggleActive = async (item: DailyScheduleItem) => {
+      const handleToggleActive = async (item: WeeklyScheduleItem) => {
         setTogglingId(item.id);
         try {
-          await onUpdateItem(item.id, { is_active: !item.is_active });
+          await onUpdateItem(item, { is_active: !item.is_active });
         } finally {
           setTogglingId(null);
         }
       };
 
+      const handleConfirmCopy = useCallback(
+        async (targetDows: DayOfWeek[]) => {
+          await onCopyDaySchedule(selectedDow, targetDows);
+        },
+        [onCopyDaySchedule, selectedDow]
+      );
+
       return (
         <div>
-          {/* Isolated Add New Scheduled Prayer Form */}
-          <AddScheduleItemForm onCreateItem={onCreateItem} />
+          {/* 7-Day Recurring Tab Bar (Egyptian Week: Saturday -> Friday, No Calendar Dates) */}
+          <div
+            role="tablist"
+            aria-label="أيام الأسبوع المتكررة"
+            className="mb-4 flex gap-2 overflow-x-auto pb-1.5 md:grid md:grid-cols-7 md:gap-2 md:overflow-visible md:pb-0"
+          >
+            {EGYPTIAN_WEEK_DAYS.map(({ dow, nameAr }) => {
+              const isSelected = dow === selectedDow;
+              const isToday = dow === todayCairoDow;
+              const count = dayCounts[dow] ?? 0;
 
-          {/* Schedule List */}
-          {sortedItems.length === 0 ? (
+              return (
+                <button
+                  key={dow}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => onSelectDow(dow)}
+                  className={`relative flex min-h-[70px] min-w-[98px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border px-2 py-2 text-center transition-all md:min-w-0 ${
+                    isSelected
+                      ? 'border-dial-glow bg-gradient-to-b from-brass-500/30 via-mahogany-800 to-mahogany-950 text-dial-cream shadow-[0_0_16px_rgba(245,224,155,0.22),inset_0_1px_0_rgba(245,224,155,0.35)]'
+                      : 'border-brass-700/70 bg-mahogany-950/80 text-brass-200/90 hover:border-brass-500 hover:bg-mahogany-900'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-1.5">
+                    <span className="font-kufi text-sm font-bold leading-none">
+                      {nameAr}
+                    </span>
+                    <span
+                      className={`inline-flex min-w-[22px] items-center justify-center rounded-full px-1.5 py-0.5 font-kufi text-[10px] font-bold tabular-nums ${
+                        count > 0
+                          ? isSelected
+                            ? 'bg-dial-glow text-mahogany-950'
+                            : 'border border-brass-600/70 bg-mahogany-900 text-brass-200'
+                          : 'border border-brass-800/70 bg-mahogany-950 text-brass-400/60'
+                      }`}
+                    >
+                      {toArabicDigits(count)}
+                    </span>
+                  </div>
+
+                  {isToday ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/60 bg-emerald-950/85 px-2 py-0.5 font-kufi text-[9px] font-bold leading-none text-emerald-300 shadow-sm">
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                      />
+                      <span>اليوم • على الهوا</span>
+                    </span>
+                  ) : (
+                    <span className="font-kufi text-[10px] text-brass-300/60">
+                      {count === 0 ? 'فارغ' : 'جدول متكرر'}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Selected Day Summary + Copy Day + Manual Today Sync Bar */}
+          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-brass-700/60 bg-mahogany-900/75 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-kufi text-sm font-bold text-dial-cream sm:text-base">
+                جدول يوم {selectedDayName}
+              </h3>
+
+              <span className="rounded-lg border border-brass-700/75 bg-mahogany-950/90 px-2.5 py-0.5 font-kufi text-[11px] font-semibold text-brass-200">
+                {toArabicDigits(activeSelectedCount)} مفعّل من{' '}
+                {toArabicDigits(selectedDayItems.length)}
+              </span>
+
+              {isSelectedToday ? (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/55 bg-emerald-950/60 px-2.5 py-0.5 font-kufi text-[11px] font-bold text-emerald-200">
+                  <Radio aria-hidden="true" className="h-3 w-3 shrink-0" />
+                  <span>أي تعديل هنا يُحدّث البث المباشر فوراً</span>
+                </span>
+              ) : (
+                <span className="font-kufi text-[11px] text-brass-300/80">
+                  يبدأ بثه تلقائياً منتصف ليل يوم {selectedDayName} بتوقيت مصر
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsCopyModalOpen(true)}
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-500/80 bg-mahogany-950 px-3.5 py-1.5 font-kufi text-xs font-bold text-dial-cream transition-colors hover:border-dial-glow hover:bg-mahogany-800"
+              >
+                <Copy
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-dial-glow"
+                />
+                <span>نسخ ليوم آخر</span>
+              </button>
+
+              {isSelectedToday && (
+                <button
+                  type="button"
+                  disabled={isSyncingToday}
+                  onClick={() => void onForceSyncToday()}
+                  className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-emerald-500/65 bg-emerald-950/60 px-3.5 py-1.5 font-kufi text-xs font-bold text-emerald-200 transition-colors hover:bg-emerald-900/70 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    aria-hidden="true"
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      isSyncingToday ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>
+                    {isSyncingToday
+                      ? 'جارٍ التحديث…'
+                      : 'تحديث بث اليوم الآن'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Isolated Add New Scheduled Prayer Form */}
+          <AddScheduleItemForm
+            selectedDow={selectedDow}
+            reusableAudioOptions={reusableAudioOptions}
+            previewingUrl={previewingUrl}
+            onPreviewUrl={onPreviewUrl}
+            onCreateItem={onCreateItem}
+          />
+
+          {/* Schedule List for Selected Weekday */}
+          {selectedDayItems.length === 0 ? (
             <p className="rounded-xl border border-brass-700/40 bg-mahogany-950/60 px-4 py-6 text-center font-body text-base text-brass-200/80">
-              لا توجد مواعيد مضافة بعد.. أضف أول موعد صلاة من الخانات فوق.
+              لا توجد مواعيد مضافة ليوم {selectedDayName} بعد.. أضف أول موعد من
+              الخانات فوق أو انسخ جدولاً من يوم آخر.
             </p>
           ) : (
             <ul className="space-y-3">
-              {sortedItems.map((item) => {
+              {selectedDayItems.map((item) => {
                 const isEditing = editingId === item.id;
                 const isPreviewing = previewingUrl === item.audio_url;
 
@@ -835,6 +1287,9 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
                     <EditScheduleItemRow
                       key={item.id}
                       item={item}
+                      reusableAudioOptions={reusableAudioOptions}
+                      previewingUrl={previewingUrl}
+                      onPreviewUrl={onPreviewUrl}
                       onSave={onUpdateItem}
                       onCancel={handleCancelEdit}
                     />
@@ -872,7 +1327,8 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
                           )}
                         </div>
                         <p className="mt-1 font-kufi text-[11px] leading-relaxed text-brass-300/80">
-                          {formatArabicDurationLabel(item.duration_seconds)} — ملف صوتي جاهز للبث
+                          {formatArabicDurationLabel(item.duration_seconds)} —
+                          ملف صوتي جاهز للبث
                         </p>
                       </div>
                     </div>
@@ -954,6 +1410,16 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
             </ul>
           )}
 
+          {/* Copy Day Schedule Modal (Rendered in document.body Portal) */}
+          <CopyDayScheduleModal
+            isOpen={isCopyModalOpen}
+            sourceDow={selectedDow}
+            todayCairoDow={todayCairoDow}
+            dayCounts={dayCounts}
+            onCancel={() => setIsCopyModalOpen(false)}
+            onConfirmCopy={handleConfirmCopy}
+          />
+
           {/* Delete Confirmation Modal (Rendered in document.body Portal) */}
           <ConfirmDialogModal
             isOpen={Boolean(confirmDeleteItem)}
@@ -961,7 +1427,7 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
             title="تأكيد حذف الموعد"
             description={
               confirmDeleteItem
-                ? `هل تريد حذف «${confirmDeleteItem.title}» من جدول الصلوات اليومية؟`
+                ? `هل تريد حذف «${confirmDeleteItem.title}» من جدول يوم ${selectedDayName}؟`
                 : ''
             }
             onCancel={handleCancelDelete}

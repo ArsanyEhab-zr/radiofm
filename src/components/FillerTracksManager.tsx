@@ -427,11 +427,11 @@ const EditFillerTrackRow: React.FC<EditFillerTrackRowProps> = React.memo(
             ));
           setEditUploadStage('compressing');
           setEditUploadProgress(0);
+          // Do NOT pass oldAssetId/oldAudioUrl here: parent safely cleans up old asset
+          // only when reference count across weekly_schedule, daily_schedule, and filler_tracks is 0.
           const uploaded = await uploadAudioToGithub({
             file: editReplacementFile,
             durationSeconds: nextDuration,
-            oldAssetId: track.github_asset_id ?? null,
-            oldAudioUrl: track.audio_url,
             onProgress: (pct, stage) => {
               setEditUploadStage(stage);
               setEditUploadProgress(pct);
@@ -734,6 +734,17 @@ export const FillerTracksManager: React.FC<FillerTracksManagerProps> =
 
       return (
         <div>
+          {/* Shared 7-Day Global Pool Clarity Badge */}
+          <div className="mb-4 inline-flex items-center gap-2 rounded-xl border border-brass-600/70 bg-mahogany-900/85 px-3.5 py-2 font-kufi text-xs font-bold leading-relaxed text-dial-glow shadow-inner">
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 rounded-full bg-dial-glow shadow-[0_0_6px_rgba(245,224,155,0.8)]"
+            />
+            <span>
+              فواصل عامة تعمل تلقائياً في أوقات الفراغ لجميع أيام الأسبوع (السبت – الجمعة)
+            </span>
+          </div>
+
           {/* Isolated Direct File Upload Add Form */}
           <AddFillerTrackForm onAddTrack={handleAddTrack} />
 
