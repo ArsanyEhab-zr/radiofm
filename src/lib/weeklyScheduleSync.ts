@@ -74,6 +74,9 @@ export const sortWeeklyScheduleItems = (
     return (a.created_at ?? a.id).localeCompare(b.created_at ?? b.id);
   });
 
+const WEEKLY_SCHEDULE_COLUMNS =
+  'id, day_of_week, title, start_time, sequence_order, audio_url, github_asset_id, duration_seconds, is_active, is_pinned, created_at';
+
 const buildLocalSeedWeeklySchedule = (): WeeklyScheduleItem[] => {
   const rows: WeeklyScheduleItem[] = [];
   for (const { dow } of EGYPTIAN_WEEK_DAYS) {
@@ -82,6 +85,7 @@ const buildLocalSeedWeeklySchedule = (): WeeklyScheduleItem[] => {
         ...item,
         id: `local-weekly-${dow}-${item.id}`,
         day_of_week: dow,
+        is_pinned: false,
       });
     }
   }
@@ -94,7 +98,10 @@ const safeReadLocalWeekly = (): WeeklyScheduleItem[] => {
     if (!raw) return buildLocalSeedWeeklySchedule();
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
-      ? (parsed as WeeklyScheduleItem[])
+      ? (parsed as WeeklyScheduleItem[]).map((item) => ({
+          ...item,
+          is_pinned: Boolean(item.is_pinned),
+        }))
       : buildLocalSeedWeeklySchedule();
   } catch {
     return buildLocalSeedWeeklySchedule();
@@ -139,9 +146,7 @@ export const fetchAllWeeklySchedule = async (): Promise<
 
   const { data, error } = await supabase
     .from('weekly_schedule')
-    .select(
-      'id, day_of_week, title, start_time, sequence_order, audio_url, github_asset_id, duration_seconds, is_active, created_at'
-    )
+    .select(WEEKLY_SCHEDULE_COLUMNS)
     .order('day_of_week', { ascending: true })
     .order('start_time', { ascending: true })
     .order('sequence_order', { ascending: true })
@@ -151,16 +156,24 @@ export const fetchAllWeeklySchedule = async (): Promise<
     throw new Error(error.message);
   }
 
-  return (data ?? []) as WeeklyScheduleItem[];
+  return ((data ?? []) as WeeklyScheduleItem[]).map((row) => ({
+    ...row,
+    is_pinned: Boolean(row.is_pinned),
+  }));
 };
 
 export const createWeeklyScheduleItem = async (
   input: Omit<WeeklyScheduleItem, 'id' | 'created_at'>
 ): Promise<WeeklyScheduleItem> => {
+  const payload = {
+    ...input,
+    is_pinned: Boolean(input.is_pinned),
+  };
+
   if (!isSupabaseConfigured || !supabase) {
     const existing = safeReadLocalWeekly();
     const created: WeeklyScheduleItem = {
-      ...input,
+      ...payload,
       id: `local-weekly-${crypto.randomUUID()}`,
       created_at: new Date().toISOString(),
     };
@@ -170,17 +183,18 @@ export const createWeeklyScheduleItem = async (
 
   const { data, error } = await supabase
     .from('weekly_schedule')
-    .insert(input)
-    .select(
-      'id, day_of_week, title, start_time, sequence_order, audio_url, github_asset_id, duration_seconds, is_active, created_at'
-    )
+    .insert(payload)
+    .select(WEEKLY_SCHEDULE_COLUMNS)
     .single();
 
   if (error) {
     throw new Error(error.message);
   }
 
-  return data as WeeklyScheduleItem;
+  return {
+    ...(data as WeeklyScheduleItem),
+    is_pinned: Boolean((data as WeeklyScheduleItem).is_pinned),
+  };
 };
 
 export const updateWeeklyScheduleItem = async (
@@ -206,16 +220,17 @@ export const updateWeeklyScheduleItem = async (
     .from('weekly_schedule')
     .update(patch)
     .eq('id', id)
-    .select(
-      'id, day_of_week, title, start_time, sequence_order, audio_url, github_asset_id, duration_seconds, is_active, created_at'
-    )
+    .select(WEEKLY_SCHEDULE_COLUMNS)
     .single();
 
   if (error) {
     throw new Error(error.message);
   }
 
-  return data as WeeklyScheduleItem;
+  return {
+    ...(data as WeeklyScheduleItem),
+    is_pinned: Boolean((data as WeeklyScheduleItem).is_pinned),
+  };
 };
 
 export const deleteWeeklyScheduleItem = async (id: string): Promise<void> => {
@@ -325,6 +340,79 @@ export const copyWeeklyScheduleDay = async (
     replaced_assets: Array.isArray(raw.replaced_assets)
       ? raw.replaced_assets
       : [],
+  };
+};
+
+export interface ApplyWeeklyDayTimeUpdate {
+  id: string;
+  start_time: string;
+  sequence_order: number;
+}
+
+export interface ApplyWeeklyDayTimesResult {
+  day_of_week: DayOfWeek;
+  updated_count: number;
+  synced_today: boolean;
+}
+
+/**
+ * Atomically updates `start_time` and `sequence_order` for unpinned rows of a single weekday
+ * via the Postgres RPC `public.apply_weekly_day_times`.
+ * Automatically syncs `daily_schedule` if `dayOfWeek` is today's Cairo weekday.
+ */
+export const applyWeeklyDayTimes = async (
+  dayOfWeek: DayOfWeek,
+  updates: ApplyWeeklyDayTimeUpdate[]
+): Promise<ApplyWeeklyDayTimesResult> => {
+  if (updates.length === 0) {
+    return {
+      day_of_week: dayOfWeek,
+      updated_count: 0,
+      synced_today: false,
+    };
+  }
+
+  if (!isSupabaseConfigured || !supabase) {
+    const existing = safeReadLocalWeekly();
+    const byId = new Map(updates.map((u) => [u.id, u]));
+    let updatedCount = 0;
+    const nextList = existing.map((item) => {
+      if (item.day_of_week !== dayOfWeek || item.is_pinned) return item;
+      const patch = byId.get(item.id);
+      if (!patch) return item;
+      updatedCount += 1;
+      return {
+        ...item,
+        start_time: patch.start_time,
+        sequence_order: patch.sequence_order,
+      };
+    });
+    safeWriteLocalWeekly(nextList);
+    return {
+      day_of_week: dayOfWeek,
+      updated_count: updatedCount,
+      synced_today: updatedCount > 0 && dayOfWeek === getCairoDayOfWeek(),
+    };
+  }
+
+  const { data, error } = await supabase.rpc('apply_weekly_day_times', {
+    p_day_of_week: dayOfWeek,
+    p_updates: updates,
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  const raw = (data ?? {}) as Partial<ApplyWeeklyDayTimesResult>;
+  return {
+    day_of_week:
+      typeof raw.day_of_week === 'number'
+        ? (raw.day_of_week as DayOfWeek)
+        : dayOfWeek,
+    updated_count:
+      typeof raw.updated_count === 'number' ? raw.updated_count : updates.length,
+    synced_today: Boolean(raw.synced_today),
   };
 };
 

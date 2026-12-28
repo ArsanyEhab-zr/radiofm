@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import {
   BookOpen,
   ChevronDown,
   ChevronUp,
   LogOut,
 } from 'lucide-react';
+import { type BatchUploadCompleteSummary } from '@/components/BatchAudioUploadModal';
 import { BrassCrestBadge } from '@/components/BrassCrestBadge';
 import {
   BrassCornerProtector,
@@ -19,6 +22,8 @@ import {
   SEED_FILLER_TRACKS,
   SEED_RADIO_STATE,
 } from '@/config/station';
+import { type RebalanceDayResult } from '@/lib/autoScheduleDistributor';
+import { toArabicDigits } from '@/lib/cairoSchedule';
 import {
   createFillerTrack,
   deleteFillerTrack,
@@ -31,6 +36,7 @@ import {
 } from '@/lib/radioSync';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
+  applyWeeklyDayTimes,
   copyWeeklyScheduleDay,
   createWeeklyScheduleItem,
   deleteGithubAudioAssetIfUnreferenced,
@@ -80,6 +86,8 @@ export const AdminStudioPage: React.FC = () => {
   fillerTracksRef.current = fillerTracks;
 
   const verifiedUserIdRef = useRef<string | null>(null);
+  const lastStudioRefreshAtRef = useRef<number>(0);
+  const isRefreshingStudioRef = useRef<boolean>(false);
 
   // Collapsible Broadcast Guide
   const [isGuideOpen, setIsGuideOpen] = useState<boolean>(false);
@@ -164,29 +172,82 @@ export const AdminStudioPage: React.FC = () => {
     };
   }, []);
 
-  // Hydrate Admin Studio data once authenticated
+  // Hydrate Admin Studio data once authenticated AND silently sync across Laptop <-> Mobile
+  // whenever the tab/app regains focus (throttled to max once per 5 seconds).
   useEffect(() => {
     if (!isAuthenticated) {
       return;
     }
     let mounted = true;
+    const REFRESH_THROTTLE_MS = 5_000;
 
-    const load = async () => {
-      const [nextRadioState, nextWeekly, nextFillers] = await Promise.all([
-        fetchRadioState(),
-        fetchAllWeeklySchedule().catch(() => [] as WeeklyScheduleItem[]),
-        fetchFillerTracks(),
-      ]);
-      if (!mounted) return;
-      setRadioState(nextRadioState);
-      setWeeklySchedule(nextWeekly);
-      setFillerTracks(nextFillers);
+    const loadStudioData = async (force = false) => {
+      const now = Date.now();
+      if (isRefreshingStudioRef.current) return;
+      if (!force && now - lastStudioRefreshAtRef.current < REFRESH_THROTTLE_MS) {
+        return;
+      }
+
+      isRefreshingStudioRef.current = true;
+      lastStudioRefreshAtRef.current = now;
+      try {
+        const [nextRadioState, nextWeekly, nextFillers] = await Promise.all([
+          fetchRadioState(),
+          fetchAllWeeklySchedule().catch(() => null),
+          fetchFillerTracks(),
+        ]);
+        if (!mounted) return;
+        setRadioState(nextRadioState);
+        if (nextWeekly !== null) {
+          setWeeklySchedule(nextWeekly);
+        }
+        setFillerTracks(nextFillers);
+        const currentDow = getCairoDayOfWeek();
+        setTodayCairoDow((prev) => (prev === currentDow ? prev : currentDow));
+      } catch {
+        // Silent background refresh failure should not disrupt active editing
+      } finally {
+        isRefreshingStudioRef.current = false;
+      }
     };
 
-    void load();
+    void loadStudioData(true);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadStudioData(false);
+      }
+    };
+
+    const handleWindowFocus = () => {
+      void loadStudioData(false);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocus);
+
+    let capacitorListenerCleanup: (() => void) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          void loadStudioData(false);
+        }
+      }).then((handle) => {
+        if (!mounted) {
+          void handle.remove();
+        } else {
+          capacitorListenerCleanup = () => {
+            void handle.remove();
+          };
+        }
+      });
+    }
 
     return () => {
       mounted = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocus);
+      capacitorListenerCleanup?.();
     };
   }, [isAuthenticated]);
 
@@ -333,6 +394,110 @@ export const AdminStudioPage: React.FC = () => {
         void deleteGithubAudioAssetIfUnreferenced(
           previousItem.github_asset_id,
           previousItem.audio_url
+        );
+      }
+    },
+    [showNotice]
+  );
+
+  const handleTogglePinScheduleItem = useCallback(
+    async (item: WeeklyScheduleItem) => {
+      const nextPinned = !item.is_pinned;
+
+      // Optimistic UI update
+      setWeeklySchedule((prev) =>
+        prev.map((row) =>
+          row.id === item.id ? { ...row, is_pinned: nextPinned } : row
+        )
+      );
+
+      try {
+        const updated = await updateWeeklyScheduleItem(item.id, {
+          is_pinned: nextPinned,
+        });
+        setWeeklySchedule((prev) =>
+          prev.map((row) => (row.id === item.id ? updated : row))
+        );
+        showNotice(
+          nextPinned
+            ? `تم تثبيت موعد الفقرة «${item.title}»`
+            : `تم إلغاء التثبيت عن «${item.title}»`
+        );
+      } catch (err) {
+        // Rollback optimistic update on failure
+        setWeeklySchedule((prev) =>
+          prev.map((row) =>
+            row.id === item.id ? { ...row, is_pinned: item.is_pinned } : row
+          )
+        );
+        showNotice(`تعذر تحديث حالة التثبيت: ${(err as Error).message}`);
+      }
+    },
+    [showNotice]
+  );
+
+  const handleRebalanceDay = useCallback(
+    async (dayOfWeek: DayOfWeek, preview: RebalanceDayResult) => {
+      const changedPayload = preview.updates
+        .filter((u) => u.changed)
+        .map((u) => ({
+          id: u.id,
+          start_time: u.newStartTime,
+          sequence_order: u.newSequenceOrder,
+        }));
+
+      if (changedPayload.length === 0) {
+        showNotice('جميع الفقرات مرتّبة بالفعل في الأماكن الفارغة.');
+        return;
+      }
+
+      const result = await applyWeeklyDayTimes(dayOfWeek, changedPayload);
+      const refreshed = await fetchAllWeeklySchedule();
+      setWeeklySchedule(refreshed);
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      if (result.synced_today) {
+        void notifyRadioProgramUpdated();
+        showNotice(
+          `تم التوزيع التلقائي لـ ${toArabicDigits(result.updated_count)} فقرة وتحديث بث اليوم بنجاح`
+        );
+      } else {
+        showNotice(
+          `تم التوزيع التلقائي لـ ${toArabicDigits(result.updated_count)} فقرة في جدول يوم ${getArabicDayName(dayOfWeek)} بنجاح`
+        );
+      }
+    },
+    [showNotice]
+  );
+
+  const handleBatchUploadComplete = useCallback(
+    async (summary: BatchUploadCompleteSummary) => {
+      const refreshed = await fetchAllWeeklySchedule();
+      setWeeklySchedule(refreshed);
+
+      const currentTodayDow = getCairoDayOfWeek();
+      setTodayCairoDow(currentTodayDow);
+
+      const isToday = summary.dayOfWeek === currentTodayDow;
+      if (isToday && summary.savedCount > 0) {
+        await syncTodayScheduleFromWeekly(true);
+        void notifyRadioProgramUpdated();
+      }
+
+      const failSuffix =
+        summary.failedCount > 0
+          ? ` (تعذر رفع ${toArabicDigits(summary.failedCount)} ملف)`
+          : '';
+
+      if (isToday) {
+        showNotice(
+          `تم رفع وتوزيع ${toArabicDigits(summary.savedCount)} ملف تلقائياً وتحديث البث المباشر لليوم بنجاح${failSuffix}`
+        );
+      } else {
+        showNotice(
+          `تم رفع وتوزيع ${toArabicDigits(summary.savedCount)} ملف تلقائياً في جدول يوم ${getArabicDayName(summary.dayOfWeek)} بنجاح${failSuffix}`
         );
       }
     },
@@ -617,8 +782,11 @@ export const AdminStudioPage: React.FC = () => {
               onPreviewUrl={handlePreviewUrl}
               onCreateItem={handleCreateScheduleItem}
               onUpdateItem={handleUpdateScheduleItem}
+              onTogglePinItem={handleTogglePinScheduleItem}
               onDeleteItem={handleDeleteScheduleItem}
               onCopyDaySchedule={handleCopyDaySchedule}
+              onRebalanceDay={handleRebalanceDay}
+              onBatchUploadComplete={handleBatchUploadComplete}
               onForceSyncToday={handleForceSyncToday}
               isSyncingToday={isSyncingToday}
             />

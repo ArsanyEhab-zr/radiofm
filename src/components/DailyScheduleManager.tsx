@@ -1,26 +1,42 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  Clock,
   Copy,
   Edit3,
   FileAudio,
+  FolderUp,
   Library,
   Link2,
   Pause,
+  Pin,
   Play,
   Plus,
   Power,
   Radio,
   RefreshCw,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import {
+  BatchAudioUploadModal,
+  type BatchUploadCompleteSummary,
+} from '@/components/BatchAudioUploadModal';
 import { ConfirmDialogModal } from '@/components/ConfirmDialogModal';
 import { CopyDayScheduleModal } from '@/components/CopyDayScheduleModal';
+import { RebalanceDayModal } from '@/components/RebalanceDayModal';
 import { ReusableAudioPicker } from '@/components/ReusableAudioPicker';
 import { detectAudioDurationSeconds } from '@/lib/audioDuration';
 import { validateAndNormalizeTrackUrl } from '@/lib/audioUrlHelper';
+import {
+  findAutoSlotsForNewTracks,
+  formatEndTimeArabic,
+  rebalanceUnpinnedItemsInDay,
+  type RebalanceDayResult,
+} from '@/lib/autoScheduleDistributor';
 import {
   formatStartTimeArabic,
   isValidStartTime,
@@ -60,6 +76,7 @@ const parseSequenceOrder = (raw: string): number => {
 
 interface AddScheduleItemFormProps {
   selectedDow: DayOfWeek;
+  existingDayItems: WeeklyScheduleItem[];
   reusableAudioOptions: ReusableAudioOption[];
   previewingUrl: string | null;
   onPreviewUrl: (url: string) => void;
@@ -76,14 +93,17 @@ interface AddScheduleItemFormProps {
 const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
   ({
     selectedDow,
+    existingDayItems,
     reusableAudioOptions,
     previewingUrl,
     onPreviewUrl,
     onCreateItem,
   }) => {
     const [title, setTitle] = useState('');
+    const [timeMode, setTimeMode] = useState<'manual' | 'auto'>('manual');
     const [startTime, setStartTime] = useState('06:00');
     const [sequenceOrderInput, setSequenceOrderInput] = useState('1');
+    const [pinNewItem, setPinNewItem] = useState(false);
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
     const [detectedFileDuration, setDetectedFileDuration] = useState<
       number | null
@@ -109,6 +129,28 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
       if (!showManualUrl || !manualAudioUrl.trim()) return null;
       return validateAndNormalizeTrackUrl(manualAudioUrl);
     }, [showManualUrl, manualAudioUrl]);
+
+    const candidateDurationForPreview = useMemo<number | null>(() => {
+      if (selectedFile) return detectedFileDuration;
+      if (selectedReusable) return selectedReusable.duration_seconds;
+      return null;
+    }, [selectedFile, detectedFileDuration, selectedReusable]);
+
+    const liveAutoSlotPreview = useMemo(() => {
+      if (timeMode !== 'auto' || candidateDurationForPreview === null) {
+        return null;
+      }
+      return findAutoSlotsForNewTracks(existingDayItems, [
+        {
+          id: 'single-draft',
+          title: title.trim() || 'فقرة جديدة',
+          durationSeconds: candidateDurationForPreview,
+        },
+      ]);
+    }, [timeMode, candidateDurationForPreview, existingDayItems, title]);
+
+    const autoPreviewPlaced = liveAutoSlotPreview?.placed[0] ?? null;
+    const autoPreviewUnplaced = liveAutoSlotPreview?.unplaced[0] ?? null;
 
     const handleSelectNewFile = async (
       e: React.ChangeEvent<HTMLInputElement>
@@ -177,7 +219,7 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         return;
       }
 
-      if (!isValidStartTime(startTime)) {
+      if (timeMode === 'manual' && !isValidStartTime(startTime)) {
         setFormError('من فضلك اختار وقت صحيح بتوقيت مصر.');
         return;
       }
@@ -200,11 +242,33 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         let finalAudioUrl = '';
         let finalAssetId: number | null = null;
         let finalDuration = detectedFileDuration ?? 1800;
+        let assignedStartTime = startTime.trim();
+        let assignedSequenceOrder = parseSequenceOrder(sequenceOrderInput);
 
         if (selectedFile) {
           if (!detectedFileDuration) {
             finalDuration = await detectLocalAudioDuration(selectedFile, 1800);
           }
+
+          if (timeMode === 'auto') {
+            const slotCheck = findAutoSlotsForNewTracks(existingDayItems, [
+              {
+                id: 'single-submit',
+                title: title.trim(),
+                durationSeconds: finalDuration,
+              },
+            ]);
+            if (slotCheck.placed.length === 0) {
+              setFormError(
+                slotCheck.unplaced[0]?.reason ??
+                  `لا توجد فترة فارغة متصلة في يوم ${selectedDayName} تتسع لمدة هذا الملف.`
+              );
+              return;
+            }
+            assignedStartTime = slotCheck.placed[0].startTime;
+            assignedSequenceOrder = slotCheck.placed[0].sequenceOrder;
+          }
+
           setUploadStage('compressing');
           setUploadProgress(0);
           const uploaded = await uploadAudioToGithub({
@@ -223,6 +287,25 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           finalAudioUrl = selectedReusable.audio_url;
           finalAssetId = selectedReusable.github_asset_id ?? null;
           finalDuration = selectedReusable.duration_seconds;
+
+          if (timeMode === 'auto') {
+            const slotCheck = findAutoSlotsForNewTracks(existingDayItems, [
+              {
+                id: 'single-submit',
+                title: title.trim(),
+                durationSeconds: finalDuration,
+              },
+            ]);
+            if (slotCheck.placed.length === 0) {
+              setFormError(
+                slotCheck.unplaced[0]?.reason ??
+                  `لا توجد فترة فارغة متصلة في يوم ${selectedDayName} تتسع لمدة هذا الملف.`
+              );
+              return;
+            }
+            assignedStartTime = slotCheck.placed[0].startTime;
+            assignedSequenceOrder = slotCheck.placed[0].sequenceOrder;
+          }
         } else {
           const urlValidation = validateAndNormalizeTrackUrl(manualAudioUrl);
           if (!urlValidation.valid) {
@@ -234,22 +317,43 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           }
           finalAudioUrl = urlValidation.normalizedUrl;
           finalDuration = await detectAudioDurationSeconds(finalAudioUrl, 1800);
+
+          if (timeMode === 'auto') {
+            const slotCheck = findAutoSlotsForNewTracks(existingDayItems, [
+              {
+                id: 'single-submit',
+                title: title.trim(),
+                durationSeconds: finalDuration,
+              },
+            ]);
+            if (slotCheck.placed.length === 0) {
+              setFormError(
+                slotCheck.unplaced[0]?.reason ??
+                  `لا توجد فترة فارغة متصلة في يوم ${selectedDayName} تتسع لمدة هذا الملف.`
+              );
+              return;
+            }
+            assignedStartTime = slotCheck.placed[0].startTime;
+            assignedSequenceOrder = slotCheck.placed[0].sequenceOrder;
+          }
         }
 
         await onCreateItem({
           day_of_week: selectedDow,
           title: title.trim(),
-          start_time: startTime.trim(),
-          sequence_order: parseSequenceOrder(sequenceOrderInput),
+          start_time: assignedStartTime,
+          sequence_order: assignedSequenceOrder,
           audio_url: finalAudioUrl,
           github_asset_id: finalAssetId,
           duration_seconds: finalDuration,
           is_active: true,
+          is_pinned: pinNewItem,
         });
 
         isTitleDirtyRef.current = false;
         setTitle('');
         setSequenceOrderInput('1');
+        setPinNewItem(false);
         clearNewFile();
         setSelectedReusable(null);
         setShowReusablePicker(false);
@@ -269,7 +373,74 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
         className="mb-5 grid grid-cols-1 gap-3.5 rounded-xl border border-brass-700/65 bg-mahogany-950/80 p-4 sm:grid-cols-12 sm:items-end"
         noValidate
       >
-        <div className="sm:col-span-12 md:col-span-5">
+        {/* Timing Mode Segmented Toggle: Manual Time vs. Auto-Distribute */}
+        <div className="sm:col-span-12">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="radiogroup"
+              aria-label="طريقة تحديد الميعاد"
+              className="inline-flex w-full flex-wrap gap-1.5 rounded-xl border border-brass-700/75 bg-mahogany-900/90 p-1 sm:w-auto"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={timeMode === 'manual'}
+                disabled={isSavingNew}
+                onClick={() => {
+                  setFormError(null);
+                  setTimeMode('manual');
+                }}
+                className={`inline-flex min-h-[38px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-kufi text-xs font-bold transition-all sm:flex-initial ${
+                  timeMode === 'manual'
+                    ? 'border border-brass-300/80 brass-plate text-mahogany-950 shadow-sm'
+                    : 'text-brass-200 hover:bg-mahogany-800 hover:text-dial-cream'
+                }`}
+              >
+                <Clock aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                <span>توقيت محدد</span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={timeMode === 'auto'}
+                disabled={isSavingNew}
+                onClick={() => {
+                  setFormError(null);
+                  setTimeMode('auto');
+                }}
+                className={`inline-flex min-h-[38px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-kufi text-xs font-bold transition-all sm:flex-initial ${
+                  timeMode === 'auto'
+                    ? 'border border-brass-300/80 brass-plate text-mahogany-950 shadow-sm'
+                    : 'text-brass-200 hover:bg-mahogany-800 hover:text-dial-cream'
+                }`}
+              >
+                <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                <span>توزيع أوتوماتيك في الأماكن الفارغة</span>
+              </button>
+            </div>
+
+            <label className="inline-flex min-h-[38px] cursor-pointer select-none items-center gap-2 rounded-xl border border-brass-700/70 bg-mahogany-900/80 px-3 py-1.5 font-kufi text-xs font-bold text-brass-200 hover:border-amber-400/60">
+              <input
+                type="checkbox"
+                checked={pinNewItem}
+                disabled={isSavingNew}
+                onChange={(e) => setPinNewItem(e.target.checked)}
+                className="h-4 w-4 accent-amber-500"
+              />
+              <Pin aria-hidden="true" className="h-3.5 w-3.5 text-amber-300" />
+              <span>تثبيت هذا الموعد</span>
+            </label>
+          </div>
+        </div>
+
+        <div
+          className={
+            timeMode === 'auto'
+              ? 'sm:col-span-12 md:col-span-5'
+              : 'sm:col-span-12 md:col-span-5'
+          }
+        >
           <label
             htmlFor="schedule-new-title"
             className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
@@ -291,50 +462,95 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
           />
         </div>
 
-        <div className="sm:col-span-6 md:col-span-4">
-          <label
-            htmlFor="schedule-new-time"
-            className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
-          >
-            الميعاد (توقيت مصر)
-          </label>
-          <input
-            id="schedule-new-time"
-            name="scheduleStartTime"
-            type="time"
-            dir="ltr"
-            value={startTime}
-            onChange={(e) => setStartTime(e.target.value)}
-            className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-left font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
-          />
-        </div>
+        {timeMode === 'manual' ? (
+          <>
+            <div className="sm:col-span-6 md:col-span-4">
+              <label
+                htmlFor="schedule-new-time"
+                className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
+              >
+                الميعاد (توقيت مصر)
+              </label>
+              <input
+                id="schedule-new-time"
+                name="scheduleStartTime"
+                type="time"
+                dir="ltr"
+                value={startTime}
+                onChange={(e) => setStartTime(e.target.value)}
+                className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-left font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+              />
+            </div>
 
-        <div className="sm:col-span-6 md:col-span-3">
-          <label
-            htmlFor="schedule-new-seq"
-            className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
-          >
-            الترتيب في نفس الساعة
-          </label>
-          <input
-            id="schedule-new-seq"
-            name="scheduleSequenceOrder"
-            type="text"
-            inputMode="numeric"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            dir="ltr"
-            value={sequenceOrderInput}
-            onChange={(e) => setSequenceOrderInput(e.target.value)}
-            onBlur={() =>
-              setSequenceOrderInput(
-                String(parseSequenceOrder(sequenceOrderInput))
-              )
-            }
-            className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-center font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
-          />
-        </div>
+            <div className="sm:col-span-6 md:col-span-3">
+              <label
+                htmlFor="schedule-new-seq"
+                className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm"
+              >
+                الترتيب في نفس الساعة
+              </label>
+              <input
+                id="schedule-new-seq"
+                name="scheduleSequenceOrder"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                dir="ltr"
+                value={sequenceOrderInput}
+                onChange={(e) => setSequenceOrderInput(e.target.value)}
+                onBlur={() =>
+                  setSequenceOrderInput(
+                    String(parseSequenceOrder(sequenceOrderInput))
+                  )
+                }
+                className="min-h-[46px] w-full rounded-xl border border-brass-700/80 bg-mahogany-900 px-3 py-2 text-center font-kufi text-sm font-bold text-dial-cream focus:border-dial-glow focus:outline-none"
+              />
+            </div>
+          </>
+        ) : (
+          <div className="sm:col-span-12 md:col-span-7">
+            <span className="mb-1.5 block font-kufi text-xs font-bold text-brass-200 sm:text-sm">
+              الموعد التلقائي المقترح (توقيت مصر)
+            </span>
+
+            {selectedFile && detectedFileDuration === null ? (
+              <div className="flex min-h-[46px] items-center gap-2 rounded-xl border border-brass-600/70 bg-mahogany-900/90 px-3.5 py-2 font-kufi text-xs font-semibold text-brass-200">
+                <Clock aria-hidden="true" className="h-4 w-4 shrink-0 text-dial-glow" />
+                <span>جارٍ قراءة مدة الملف لحساب أقرب مكان فارغ…</span>
+              </div>
+            ) : autoPreviewPlaced ? (
+              <div className="flex min-h-[46px] flex-wrap items-center gap-2 rounded-xl border border-emerald-500/65 bg-emerald-950/45 px-3.5 py-2 font-kufi text-xs font-bold text-emerald-200">
+                <Sparkles aria-hidden="true" className="h-4 w-4 shrink-0 text-emerald-300" />
+                <span>
+                  سيتم وضعها تلقائياً الساعة{' '}
+                  <strong className="text-dial-glow">
+                    {formatStartTimeArabic(autoPreviewPlaced.startTime)}
+                  </strong>{' '}
+                  (حتى {formatEndTimeArabic(autoPreviewPlaced.endTime)})
+                </span>
+              </div>
+            ) : autoPreviewUnplaced ? (
+              <div
+                role="alert"
+                className="flex min-h-[46px] items-center gap-2 rounded-xl border border-red-500/70 bg-red-950/55 px-3.5 py-2 font-kufi text-xs font-bold text-red-200"
+              >
+                <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 text-red-300" />
+                <span>
+                  {autoPreviewUnplaced.reason} جرّب ملفاً أقصر أو اختر «توقيت محدد».
+                </span>
+              </div>
+            ) : (
+              <div className="flex min-h-[46px] items-center gap-2 rounded-xl border border-brass-700/70 bg-mahogany-900/80 px-3.5 py-2 font-kufi text-xs text-brass-200/90">
+                <Sparkles aria-hidden="true" className="h-4 w-4 shrink-0 text-dial-glow" />
+                <span>
+                  اختر ملفاً صوتياً من جهازك أو من الملفات المرفوعة سابقاً ليظهر الموعد التلقائي فوراً.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Direct File Picker + Reuse Uploaded File + Submit */}
         <div className="space-y-2.5 sm:col-span-12">
@@ -382,8 +598,11 @@ const AddScheduleItemForm: React.FC<AddScheduleItemFormProps> = React.memo(
 
             <button
               type="submit"
-              disabled={isSavingNew}
-              className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-200 brass-plate px-5 py-2.5 font-kufi text-sm font-bold text-mahogany-950 shadow-md transition-transform hover:scale-[1.01] active:scale-[0.99] disabled:opacity-60 sm:min-w-[165px]"
+              disabled={
+                isSavingNew ||
+                (timeMode === 'auto' && Boolean(autoPreviewUnplaced))
+              }
+              className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-brass-200 brass-plate px-5 py-2.5 font-kufi text-sm font-bold text-mahogany-950 shadow-md transition-transform hover:scale-[1.01] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-[165px]"
             >
               <Plus
                 aria-hidden="true"
@@ -993,10 +1212,18 @@ interface DailyScheduleManagerProps {
     item: WeeklyScheduleItem,
     patch: Partial<Omit<WeeklyScheduleItem, 'id' | 'created_at'>>
   ) => Promise<void>;
+  onTogglePinItem: (item: WeeklyScheduleItem) => Promise<void>;
   onDeleteItem: (item: WeeklyScheduleItem) => Promise<void>;
   onCopyDaySchedule: (
     sourceDow: DayOfWeek,
     targetDows: DayOfWeek[]
+  ) => Promise<void>;
+  onRebalanceDay: (
+    dayOfWeek: DayOfWeek,
+    preview: RebalanceDayResult
+  ) => Promise<void>;
+  onBatchUploadComplete: (
+    summary: BatchUploadCompleteSummary
   ) => Promise<void>;
   onForceSyncToday: () => Promise<void>;
   isSyncingToday: boolean;
@@ -1006,9 +1233,11 @@ interface DailyScheduleManagerProps {
  * Full 7-day recurring weekly schedule manager (Saturday–Friday, no calendar dates).
  * Reads/writes `public.weekly_schedule` filtered by `day_of_week`, with:
  *   1) Egyptian 7-day tab bar with today's live badge & per-day item counts
- *   2) Copy-day schedule modal to duplicate one day into other weekdays
- *   3) Reusable uploaded audio picker across all 7 days (zero re-uploads)
- *   4) Instant live propagation when editing today's Cairo day + manual sync button
+ *   2) Pin/Lock toggle per schedule card + One-click Day Auto-Distribute into free gaps
+ *   3) Multi-file Batch Upload & Auto-Distribute modal + Single-item Auto-Slot mode
+ *   4) Copy-day schedule modal to duplicate one day into other weekdays
+ *   5) Reusable uploaded audio picker across all 7 days (zero re-uploads)
+ *   6) Instant live propagation when editing today's Cairo day + manual sync button
  */
 export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
   React.memo(
@@ -1021,16 +1250,22 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
       onPreviewUrl,
       onCreateItem,
       onUpdateItem,
+      onTogglePinItem,
       onDeleteItem,
       onCopyDaySchedule,
+      onRebalanceDay,
+      onBatchUploadComplete,
       onForceSyncToday,
       isSyncingToday,
     }) => {
       const [editingId, setEditingId] = useState<string | null>(null);
       const [togglingId, setTogglingId] = useState<string | null>(null);
+      const [pinningId, setPinningId] = useState<string | null>(null);
       const [confirmDeleteItem, setConfirmDeleteItem] =
         useState<WeeklyScheduleItem | null>(null);
       const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
+      const [isBatchModalOpen, setIsBatchModalOpen] = useState(false);
+      const [isRebalanceModalOpen, setIsRebalanceModalOpen] = useState(false);
 
       // Reset open inline editor when switching days
       useEffect(() => {
@@ -1113,6 +1348,18 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
         [selectedDayItems]
       );
 
+      const pinnedSelectedCount = useMemo(
+        () =>
+          selectedDayItems.filter((item) => item.is_active && item.is_pinned)
+            .length,
+        [selectedDayItems]
+      );
+
+      const rebalancePreview = useMemo(
+        () => rebalanceUnpinnedItemsInDay(selectedDayItems),
+        [selectedDayItems]
+      );
+
       const isSelectedToday = selectedDow === todayCairoDow;
       const selectedDayName = getArabicDayName(selectedDow);
 
@@ -1133,12 +1380,25 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
         }
       };
 
+      const handleTogglePin = async (item: WeeklyScheduleItem) => {
+        setPinningId(item.id);
+        try {
+          await onTogglePinItem(item);
+        } finally {
+          setPinningId(null);
+        }
+      };
+
       const handleConfirmCopy = useCallback(
         async (targetDows: DayOfWeek[]) => {
           await onCopyDaySchedule(selectedDow, targetDows);
         },
         [onCopyDaySchedule, selectedDow]
       );
+
+      const handleConfirmRebalance = useCallback(async () => {
+        await onRebalanceDay(selectedDow, rebalancePreview);
+      }, [onRebalanceDay, selectedDow, rebalancePreview]);
 
       return (
         <div>
@@ -1201,8 +1461,8 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
             })}
           </div>
 
-          {/* Selected Day Summary + Copy Day + Manual Today Sync Bar */}
-          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-brass-700/60 bg-mahogany-900/75 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
+          {/* Selected Day Summary + Batch Upload + Auto-Distribute + Copy Day + Manual Today Sync Bar */}
+          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-brass-700/60 bg-mahogany-900/75 px-3.5 py-3">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-kufi text-sm font-bold text-dial-cream sm:text-base">
                 جدول يوم {selectedDayName}
@@ -1212,6 +1472,13 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
                 {toArabicDigits(activeSelectedCount)} مفعّل من{' '}
                 {toArabicDigits(selectedDayItems.length)}
               </span>
+
+              {pinnedSelectedCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/55 bg-amber-950/55 px-2.5 py-0.5 font-kufi text-[11px] font-bold text-amber-200">
+                  <Pin aria-hidden="true" className="h-3 w-3 shrink-0" />
+                  <span>{toArabicDigits(pinnedSelectedCount)} مثبّت</span>
+                </span>
+              )}
 
               {isSelectedToday ? (
                 <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/55 bg-emerald-950/60 px-2.5 py-0.5 font-kufi text-[11px] font-bold text-emerald-200">
@@ -1226,6 +1493,31 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsBatchModalOpen(true)}
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-dial-glow/80 bg-dial-glow/15 px-3.5 py-1.5 font-kufi text-xs font-bold text-dial-glow transition-colors hover:bg-dial-glow/25"
+              >
+                <FolderUp
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0"
+                />
+                <span>رفع متعدد وتوزيع تلقائي</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedDayItems.length === 0}
+                onClick={() => setIsRebalanceModalOpen(true)}
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-500/70 bg-amber-950/45 px-3.5 py-1.5 font-kufi text-xs font-bold text-amber-200 transition-colors hover:border-amber-400 hover:bg-amber-900/55 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Sparkles
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-amber-300"
+                />
+                <span>توزيع تلقائي للفراغات</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setIsCopyModalOpen(true)}
@@ -1264,6 +1556,7 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
           {/* Isolated Add New Scheduled Prayer Form */}
           <AddScheduleItemForm
             selectedDow={selectedDow}
+            existingDayItems={selectedDayItems}
             reusableAudioOptions={reusableAudioOptions}
             previewingUrl={previewingUrl}
             onPreviewUrl={onPreviewUrl}
@@ -1306,13 +1599,25 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
                     }`}
                   >
                     <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
-                      <div className="flex shrink-0 flex-col items-center rounded-xl border border-brass-700/75 bg-mahogany-900 px-2.5 py-1.5 text-center">
+                      <div
+                        className={`flex shrink-0 flex-col items-center rounded-xl border px-2.5 py-1.5 text-center ${
+                          item.is_pinned
+                            ? 'border-amber-400/80 bg-amber-950/45 shadow-[0_0_12px_rgba(245,158,11,0.14)]'
+                            : 'border-brass-700/75 bg-mahogany-900'
+                        }`}
+                      >
                         <span className="whitespace-nowrap font-kufi text-xs font-bold tabular-nums text-dial-glow">
                           {formatStartTimeArabic(item.start_time)}
                         </span>
                         <span className="whitespace-nowrap font-kufi text-[10px] text-brass-300/80">
                           رقم {toArabicDigits(item.sequence_order)}
                         </span>
+                        {item.is_pinned && (
+                          <span className="mt-1 inline-flex items-center gap-0.5 rounded-full border border-amber-400/70 bg-amber-500/20 px-1.5 py-0.5 font-kufi text-[9px] font-bold leading-none text-amber-200">
+                            <Pin aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                            <span>مثبّت</span>
+                          </span>
+                        )}
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -1334,6 +1639,26 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
                     </div>
 
                     <div className="flex flex-wrap shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={pinningId === item.id}
+                        aria-pressed={item.is_pinned}
+                        onClick={() => void handleTogglePin(item)}
+                        className={`inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 font-kufi text-xs font-bold transition-colors disabled:opacity-60 ${
+                          item.is_pinned
+                            ? 'border-amber-400/90 bg-amber-500/20 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.18)] hover:bg-amber-500/30'
+                            : 'border-brass-600/85 bg-mahogany-900 text-brass-200 hover:border-amber-400/65 hover:text-amber-200'
+                        }`}
+                      >
+                        <Pin
+                          aria-hidden="true"
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            item.is_pinned ? 'fill-amber-300 text-amber-300' : ''
+                          }`}
+                        />
+                        <span>{item.is_pinned ? 'مثبّت' : 'تثبيت'}</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => onPreviewUrl(item.audio_url)}
@@ -1409,6 +1734,25 @@ export const DailyScheduleManager: React.FC<DailyScheduleManagerProps> =
               })}
             </ul>
           )}
+
+          {/* Multi-File Batch Upload & Auto-Distribute Modal (Portal) */}
+          <BatchAudioUploadModal
+            isOpen={isBatchModalOpen}
+            selectedDow={selectedDow}
+            existingDayItems={selectedDayItems}
+            onClose={() => setIsBatchModalOpen(false)}
+            onBatchComplete={onBatchUploadComplete}
+          />
+
+          {/* One-Click Day Auto-Distribute Confirmation Modal (Portal) */}
+          <RebalanceDayModal
+            isOpen={isRebalanceModalOpen}
+            selectedDow={selectedDow}
+            isSelectedToday={isSelectedToday}
+            preview={rebalancePreview}
+            onCancel={() => setIsRebalanceModalOpen(false)}
+            onConfirm={handleConfirmRebalance}
+          />
 
           {/* Copy Day Schedule Modal (Rendered in document.body Portal) */}
           <CopyDayScheduleModal
